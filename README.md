@@ -1,65 +1,70 @@
-<div align="center">
-  <!-- Github Actions -->
+<div allineare="centro">
+  <!-- Azioni Github -->
   <a href="https://github.com/freenet/freenet-core/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/freenet/freenet-core/ci.yml?branch=main&label=tests&style=flat-square" alt="continuous integration status" />
+    <img src="https://img.shields.io/github/actions/workflow/status/freenet/freenet-core/ci.yml?branch=main&eticatta=test&stile=piatto-quadrato" alt="stato di integrazione continua" />
   </a>
   <a href="https://crates.io/crates/freenet">
     <img src="https://img.shields.io/crates/v/freenet.svg?style=flat-square"
-    alt="Crates.io version" />
+    alt="Versione Crates.io" />
   </a>
   <a href="https://matrix.to/#/#freenet-locutus:matrix.org">
-    <img src="https://img.shields.io/matrix/freenet-locutus:matrix.org?label=matrix&logo=matrix&style=flat-square" alt="matrix" />
+    <img src="https://img.shields.io/matrix/freenet-locutus:matrix.org?label=matrix&logo=matrice&stile=piatto-quadrato" alt="matrice" />
   </a>
   <a href="https://docs.rs/freenet">
-    <img src="https://img.shields.io/badge/docs-latest-blue.svg?style=flat-square&label=api%20docs"
-      alt="docs.rs docs" />
+    <img src="https://img.shields.io/badge/docs-latest-blue.svg?style=flat-square&etichetta=api%20docs"
+      alt="documenti docs.rs" />
   </a>
 </div>
 
-This is the freenet-core repository. To learn more about Freenet please visit our website
-at [freenet.org](https://freenet.org/).
+Questo è il repository freenet-core. Per sapere di più su Freenet visita il nostro sito web
+presso [freenet.org](https://freenet.org/).
 
-# Decentralize Everything
+# Decentralizza tutto
 
-Freenet is the internet as it should be—fully decentralized, designed to put you back in control. Imagine a global shared
-computer where you can communicate and collaborate freely, without reliance on big tech. Freenet lets you regain your
-digital independence.
+Freenet è Internet come dovrebbe essere—completamente decentralizzato, progettato per rimetterti in controllo. Immagina una condivisione globale
+computer in cui è possibile comunicare e collaborare liberamente, senza dover ricordare tutti i grandi aziende tecnologiche. Freenet ti permette di riconquistare il tuo
+indipendenza digitale.
 
-Freenet is a peer-to-peer network that transforms users’ computers into a resilient, distributed platform on which anyone
-can build decentralized services. Every peer contributes to a fault-tolerant collective, ensuring services are always
-available and robust.
+Freenet è una rete peer-to-peer che trasforma i computer degli utili’ in una piattaforma resiliente e distribuita su cui chiunque
+può creare servizi decentralizzati. Ogni contributo a un collettivo tollerante agli errori, garantendo che i servizi siano sempre
+disponibile e robusto.
 
-Today’s web is a series of siloed services, but every system built on Freenet is fully interoperable by default. Freenet
-apps can be built with popular web frameworks, accessed through any browser just like the web.
+Il web odierno è costo da una serie di servizi isolati, ma ogni sistema basato su Freenet è completamente interoperabile per imposta predefinita. Freenet
+le app possono esse create con framework web popolare, a cui si accedono tramite qualiasi browser proprio come il web.
 
-## Whitepaper
+## Libro bianco
 
-For an architectural overview — covering the contract model (idempotent commutative
-monoids on application state), summary/delta synchronization, small-world adaptive
-routing, and the delegate model for private state — see the
-[Freenet whitepaper](https://freenet.org/whitepaper/).
-Source: [github.com/freenet/paper-1](https://github.com/freenet/paper-1).
+Per una panoramica architettonica — che copre il modello contrattuale (commutativo idempotente
+monoidi sullo stato dell'applicazione), sincronizzazione sommaria/delta, adattatore piccolo mondo
+routing e il modello delegato per lo stato privato — vedere il
+[Libro bianco di Freenet](https://freenet.org/whitepaper/).
+Fonte: [github.com/freenet/paper-1](https://github.com/freenet/paper-1).
 
-## Build Instructions
+## Istruzioni per la costruzione
 
-To install the Freenet core:
-
-```bash
-$ cargo install --path crates/core
-```
-
-Or for the fdev utility:
+Per installare il core Freenet:
 
 ```bash
-$ cargo install --path crates/fdev
+$ cargo install --percorso casse/nucleo
 ```
 
-## Contributing
+Oppure per l'utilità fdev:
 
-We welcome contributions, but **feature PRs opened without a prior approved
-issue will be auto-closed** — reviewer attention is our scarcest resource.
-Bug fixes and non-overreaching performance improvements are accepted without
-prior discussion; anything that adds or changes behavior needs an issue and a
-maintainer's sign-off first.
+```bash
+$ installazione carico --percorso casse/fdev
+```
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+## Contribuendo
+
+Accogliamo volontari i contributi, ma **funzione PR apertura senza previa approvazione
+il problema verrà chiuso automaticamente** — l'attrazione dei revisori è la nostra risa più cicatrice.
+Le correzioni di bug ei migliori delle prestazioni non successive sono accettati senza
+discussione preliminare; tutto ciò che aggiorna o modifica il comportamento necessario di un problema e di un
+prima l'approvazione del manutentore.
+
+
+⚠️ Avviso / Disclaimer
+Italiano — Questo progetto è realizzato esclusivamente a scopo educativo e di studio. Il software è fornito "così com'è", senza garanzie di alcun tipo. L'autore non si assume alcuna responsabilità per l'uso che ne viene fatto, né per i contenuti pubblicati dagli utenti sulla rete, né per eventuali danni diretti o indiretti. Chi lo usa se ne assume la piena responsabilità e deve rispettare le leggi del proprio paese.
+
+English — This project is made for educational and study purposes only. The software is provided "as is", without warranty of any kind. The author takes no responsibility for how it is used, for content published by users on the network, or for any direct or indirect damage. Anyone who uses it does so at their own risk and must follow the laws of their own country.
+Leggere [CONTRIBUTO.md](CONTRIBUTO.md) prima di aprile un PR.
