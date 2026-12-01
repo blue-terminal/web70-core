@@ -20,14 +20,19 @@ type Version = (u8, u8, u16);
 /// One thing a node's upgrades did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuicUpgradeRecord {
-    /// On the runtime's clock, which every node shares.
+    /// Since the first record, on the clock of the runtime that recorded it. The
+    /// direct runner has one runtime, so times compare across nodes. Under turmoil
+    /// each host's clock starts when its runtime is built, so compare times only
+    /// within one node.
     pub at: Duration,
     pub node: SocketAddr,
     pub peer: SocketAddr,
-    /// The session's number in its node; 0 for a node with QUIC off.
+    /// The session's number in its node; 0 for a node with QUIC off, and for a
+    /// record about no session (an injected fault, with the node as `peer`).
     pub session: u64,
     /// An `Outcome` in its `Debug` form, or `received ...`, `sent ...`,
-    /// `closed path with ...`, `stale connection ...`, `session ended`.
+    /// `closed path with ...`, `stale connection ...`, `session ended`,
+    /// `injected an Initial`, `failed the endpoint at <ms> ms`.
     pub what: String,
     /// The path permits the node held just after this.
     pub permits: usize,
@@ -42,10 +47,21 @@ struct TraceData {
     connections: Mutex<BTreeMap<SocketAddr, usize>>,
     /// Nodes that receive an extra Initial each time they allow a peer.
     initial_on_attempt: Mutex<BTreeSet<SocketAddr>>,
-    /// Nodes that send each short message on a path that may carry data.
-    shorts_on_paths: Mutex<BTreeSet<SocketAddr>>,
+    /// A data ramp start of the test's own, in seconds on the virtual clock;
+    /// negative for one before the run began.
+    ramp_start: Mutex<Option<i64>>,
+    /// Nodes that run the release's own share instead ([`QuicUpgradeTrace::run_without_ramp`]).
+    no_ramp: Mutex<BTreeSet<SocketAddr>>,
+    /// Nodes that build their paths to refuse data while they advertise the bit.
+    refuse_data: Mutex<BTreeSet<SocketAddr>>,
     /// The version a peer reports, and the release it then reads as.
     release: Mutex<Option<(Version, Version)>>,
+    /// Nodes that rebuild their QUIC endpoint when it dies
+    /// ([`QuicUpgradeTrace::rebuild_endpoint`]).
+    rebuild: Mutex<BTreeSet<SocketAddr>>,
+    /// Nodes treated as exiting for their supervisor when their endpoint
+    /// dies ([`QuicUpgradeTrace::supervise`]).
+    supervised: Mutex<BTreeSet<SocketAddr>>,
 }
 
 /// A network's upgrade records. Clones share them.
@@ -117,12 +133,28 @@ impl QuicUpgradeTrace {
         self.data.initial_on_attempt.lock().insert(node);
     }
 
-    /// `node` sends each message that fits a packet as a Short on the connection's
-    /// path, when that path may carry data. Nothing else calls a path's data sends
-    /// yet, so this is how a simulation gets real messages onto one. If the send
-    /// fails the message is lost, since there is no fallback to UDP here.
-    pub fn send_shorts_on_paths(&self, node: SocketAddr) {
-        self.data.shorts_on_paths.lock().insert(node);
+    /// Every node with no `quic-data-percent` ramps its data share
+    /// (`slice::ramp_percent`) from a start `ago` before the run began (zero:
+    /// from the run's start), in place of the release's
+    /// `QUIC_DATA_RAMP_START`, so a short run can cover any part of the ramp
+    /// on the real curve.
+    pub fn ramp_data_started_before(&self, ago: Duration) {
+        *self.data.ramp_start.lock() = Some(-i64::try_from(ago.as_secs()).unwrap_or(i64::MAX));
+    }
+
+    /// `node` takes no ramp from [`Self::ramp_data_started_before`]: it runs the
+    /// share this build gives with no ramp (`QUIC_DATA_RAMP_START = None`, so
+    /// the fixed `QUIC_DATA_PERCENT`), as a node on the emergency-stop release
+    /// does.
+    pub fn run_without_ramp(&self, node: SocketAddr) {
+        self.data.no_ramp.lock().insert(node);
+    }
+
+    /// `node` advertises its data bit but builds every path to refuse data, as a
+    /// node with a gating bug would. Its peer sends data, the node refuses it and
+    /// closes the path, and the pair's data goes on UDP.
+    pub fn refuse_data_while_advertising(&self, node: SocketAddr) {
+        self.data.refuse_data.lock().insert(node);
     }
 
     /// A peer that reports `real` is treated as running `release` when the machine
@@ -134,9 +166,27 @@ impl QuicUpgradeTrace {
         *self.data.release.lock() = Some((real, release));
     }
 
-    /// `node`'s QUIC endpoint driver fails `at` after its transport opens.
+    /// `node`'s QUIC endpoint driver fails `at` after its transport opens, on the
+    /// path clock (the network's VirtualTime in simulation). The node records
+    /// `failed the endpoint at <ms> ms` with that clock's time.
     pub fn fail_endpoint_at(&self, node: SocketAddr, at: Duration) {
         self.data.down_at.lock().insert(node, at);
+    }
+
+    /// `node` rebuilds its QUIC endpoint in process when it dies, as a node
+    /// with no supervisor does once `quic::rebuild::ENDPOINT_REBUILD` is on
+    /// (#6272). The node records `rebuilt the endpoint at <ms> ms` on the path
+    /// clock for each endpoint it builds in place of a dead one. A fault set
+    /// with [`Self::fail_endpoint_at`] fails only the first endpoint.
+    pub fn rebuild_endpoint(&self, node: SocketAddr) {
+        self.data.rebuild.lock().insert(node);
+    }
+
+    /// `node` counts as exiting for its supervisor when its endpoint dies, as
+    /// a node run with `FREENET_SUPERVISED` does, for the decision whether it
+    /// rebuilds the endpoint (`quic::rebuild::enabled_at`): it never does.
+    pub fn supervise(&self, node: SocketAddr) {
+        self.data.supervised.lock().insert(node);
     }
 
     pub(crate) fn node(&self, addr: SocketAddr) -> NodeTrace {
@@ -214,8 +264,21 @@ impl NodeTrace {
         }
     }
 
-    pub(crate) fn sends_shorts_on_paths(&self) -> bool {
-        self.trace.data.shorts_on_paths.lock().contains(&self.addr)
+    pub(crate) fn data_ramp_start(&self) -> Option<i64> {
+        if self.runs_without_ramp() {
+            return None;
+        }
+        *self.trace.data.ramp_start.lock()
+    }
+
+    /// Whether this node runs as the emergency-stop release
+    /// ([`QuicUpgradeTrace::run_without_ramp`]).
+    pub(crate) fn runs_without_ramp(&self) -> bool {
+        self.trace.data.no_ramp.lock().contains(&self.addr)
+    }
+
+    pub(crate) fn refuses_data_while_advertising(&self) -> bool {
+        self.trace.data.refuse_data.lock().contains(&self.addr)
     }
 
     pub(crate) fn wrong_record(&self) -> bool {
@@ -224,6 +287,16 @@ impl NodeTrace {
 
     pub(crate) fn down_at(&self) -> Option<Duration> {
         self.trace.data.down_at.lock().get(&self.addr).copied()
+    }
+
+    /// Whether this node rebuilds its endpoint ([`QuicUpgradeTrace::rebuild_endpoint`]).
+    pub(crate) fn rebuilds_endpoint(&self) -> bool {
+        self.trace.data.rebuild.lock().contains(&self.addr)
+    }
+
+    /// Whether this node counts as supervised ([`QuicUpgradeTrace::supervise`]).
+    pub(crate) fn supervised(&self) -> bool {
+        self.trace.data.supervised.lock().contains(&self.addr)
     }
 
     pub(crate) fn register_permits(&self, permits: QuicPathPermits) {

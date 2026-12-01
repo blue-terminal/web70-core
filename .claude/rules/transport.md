@@ -5,6 +5,8 @@ paths:
 
 # Transport Module Rules
 
+This file holds the rules, invariants and prohibitions, each with its reason. The mechanism detail behind each section is in `docs/architecture/transport/rules-reference.md` (pointers below). When a change alters a mechanism or a rule, update BOTH files in the same change, and fix whichever one is wrong when they disagree.
+
 ## Cryptographic Rules
 
 ### WHEN handling encryption
@@ -68,145 +70,41 @@ Per-connection mode (default):
   → Default: 10 Mbps (1,250,000 bytes/sec); see DEFAULT_RATE_BYTES_PER_SEC in fixed_rate/controller.rs
   → bandwidth-limit caps each connection's rate (unset by default)
 
-Global pool mode:
-  → total-bandwidth-limit enables this
+Global pool mode (can be toggled live via LiveBandwidthControl / POST /v{1,2}/config/bandwidth-limit):
+  → total-bandwidth-limit enables this (0 or unset = unlimited)
   → Formula: rate = max(total/connections, min_per_connection)
   → min_per_connection prevents starvation; clamped to the total
   → total-bandwidth-limit is ALSO a node-wide egress cap (egress_cap.rs)
+  → GlobalBandwidthManager is always constructed so live toggles can transition
+    between unlimited (total == 0) and capped (total > 0) without restarting
 ```
 
 ### Node-wide egress cap (#5940 decision 3)
 
-```
-DemuxSocket owns one EgressCap (token bucket, allowed to go into debt) when
-total-bandwidth-limit is set, and charges EVERY datagram it sends. No setting
-→ no cap → one Option check per send.
+- `DemuxSocket` holds a shared `EgressCap` whenever `global_bandwidth` is present, starting disabled (`rate == 0`) when uncapped so the local dashboard can toggle a cap live (#6375); when disabled, `egress_cap()` returns `None` after one relaxed atomic load, and `SendPacer::is_active()` short-circuits the uncapped QUIC write path with a single relaxed atomic load. Only stream fragment tasks WAIT for it (`outbound_stream.rs::capped_attempt`); all else is charged once sent, into debt.
+- Live cap updates go through `LiveBandwidthControl` (`transport/live_bandwidth.rs`): `persist_lock` serializes `config.toml` writes outside the lightweight `egress_cap` lock; `EgressCap::set_rate` serializes rate changes with `rate_change_lock`, rescales `empty_at_ns` before publishing `rate_bytes_per_sec` with `Release` ordering, brackets `rate_bytes_per_sec` publication and retransmit-state resets with an even/odd `rate_epoch` seqlock (`load_rate_and_epoch()`) for retransmit admission, and wakes queued waiters via `AdmissionQueue::wake_all()` when disabling or raising the cap. `POST /v{1,2}/config/bandwidth-limit` enforces loopback-only access, rejects hosted mode, requires `Content-Type: application/json`, and requires exact same-origin (`scheme`, `host`, `port`).
+- NEVER add a wait to the listener loop, handshake tasks, keepalive, `outbound_short_message`, or anything in `PeerConnection::recv`: recv is a cancellable `select!` that changes state before it sends.
+- NEVER put a reservation on the NODE cap (leaked capacity); nothing is reserved there while a sender waits, it is charged only at send. Random-race waiters starve (#6112), so waiters queue.
+- Per-connection admission is IN ORDER: pay the bucket ONCE via `TokenBucket::reserve`; a reservation that would reach the stream deadline is not made (`reserve_within`). A send error after the take does NOT refund.
+- Node-cap admission is IN ORDER, one queue shared by streams and QUIC (`StreamPacing::wait_for_admission` over `EgressCap::poll_admit`); admit only when the bucket holds the waiter's datagram plus one per waiter ahead.
+- cwnd check and `egress_cap::try_take` run back to back with NO await before the send; a held or failed-take stream requeues AT ITS PLACE (`held_place`).
+- No take ever uses an admission it does not name (`AdmissionWaiter::named`; QUIC via `HANDED_ADMISSION`, which relies on freenet-quinn 0.11.13 call order: a quinn bump MUST re-check).
+- NEVER evict a waiter; none is admitted with more than `MAX_ADMISSION_WAKERS` ahead (`a_waiter_past_the_count_bound_is_not_admitted_by_a_large_burst`).
+- `StreamPacing` checks the gap BEFORE every take, after every sleep and every cwnd-wait poll; at `PACED_WAIT_DEADLINE` the stream fails stream-scoped, flight released (first fragment too).
+- Unpaced debt is capped at `DEBT_LIMIT`. `poll_admit` is `Ready` exactly when `try_take` would succeed (`admits`) and takes nothing.
+- Every take is at most one datagram within the burst (QUIC: one segment per transmit, debug-asserted); the node sends at most burst + rate x interval + bytes forgiven.
+- A deadline death signals `StreamSendOutcome::EgressAbandoned`, not `Dropped`; every consumer treats anything but `Delivered` as not delivered; keep it that way when adding a variant (#6143).
+- The QUIC endpoint MUST run on the cap's clock. Tests assert on per-cap `EgressCap::stats()`, never the global counters.
 
-Only stream fragment tasks WAIT for the bucket (send_stream, pipe_stream;
-outbound_stream.rs::capped_attempt). With a cap, a fragment pays its
-connection's bucket ONCE with TokenBucket::reserve (debt, then sleep the
-exact deficit, no jitter), as the uncapped path does: PER-CONNECTION
-ADMISSION IS IN ORDER. A reservation whose wait would reach the stream's
-deadline is not made (TokenBucket::reserve_within, one lock) and the
-stream fails at once, blamed like a deadline failure with the would-be
-wait counted as connection time: a refused reservation takes no place, so
-it cannot delay the fragments behind it (otherwise above
-~5 x rate / 1200 streams on a connection nearly every stream fails).
-Refusals are counted apart, egress_streams_refused_<cause> (connection or
-other; never cap, nothing has slept for the cap before a reservation), with
-gap + would-be wait as the gap, and their own WARN;
-egress_streams_abandoned_<cause> means only streams that died at the
-deadline. A reservation that is made and later refunded (cancel, a later
-failure) does NOT move its followers up: queued waits are not recomputed.
-An admitted newcomer CAN delay streams already in progress (as uncapped
-and in 0.2.147); a per-connection scheduler is future work for both.
-egress_long_waits_<cause> does not count refusals; read it together with
-egress_streams_refused_<cause>. Only the
-connection wait is checked: a
-fragment can still fail on the node cap at the deadline. Otherwise the
-fragment keeps the payment (ConnectionPayment) through every later wait,
-on cwnd and on the cap; if the fragment is not sent it is given back,
-clamped to capacity (a late refund credits at most one datagram the
-refill also covered: capacity moves between connections, the node cap
-holds; so no timer-slack margin is needed), and a send error after the
-take does not refund it (as uncapped). Rate updates every RTT can
-reorder waiters slightly, as on the uncapped reserve path; order is not
-a correctness property of the cap. Then each attempt is:
-cwnd check, node-wide egress_cap::try_take, back to back with no await
-before the send; if the cap is short, sleep through StreamPacing (deficit x
-U[1.0, 1.4) + U[0, 2 ms)) and start again from the cwnd check. NODE-CAP
-ADMISSION IS A RACE: nothing is held on the cap while waiting, the order
-among waiters is random, so connections share the cap by their number of
-waiting streams (no isolation between connections). The kept connection
-payment can be stale after a cwnd or cap wait (the bucket refills under
-it): a connection may then exceed its bucket by one datagram per waiting
-stream. That moves capacity between connections only; the node cap is
-unaffected.
-NEVER put a reservation on the NODE cap (earlier reservation/hold models
-there leaked capacity). 0.2.148 used try_take + jittered retry on
-the per-connection bucket too; the race starved streams on busy connections
-past 5 s (every abandonment on capped peers was `connection`, failures
-doubled on the busiest capped peer). StreamPacing (one per stream, only with
-a cap) measures the gap since the stream's previous fragment was sent, the
-gap the receiver's STREAM_INACTIVITY_TIMEOUT times, and is checked BEFORE
-every take and after every sleep, and on every poll of the cwnd wait: at
-PACED_WAIT_DEADLINE (5 s) the stream fails, stream-scoped, with its flight
-released, and the fragment is not sent. The deadline also applies to the
-first fragment, which the receiver does not time (its 5 s timer starts when
-fragment #1 arrives; before that it waits up to STREAM_CLAIM_TIMEOUT, 60 s).
-That is deliberate admission control: a stream that cannot get one slot in
-5 s fails fast and the operation retries elsewhere. The overload drop-off
-has the same shape as 0.2.147 (the receiver's timeout) but fails fast.
-In pipe_stream the first gap starts when the first upstream chunk arrives
-(pipe_stream's own 5 s upstream inactivity select bounds that wait), and
-from fragment #2 on, time waiting on the upstream stream counts toward the
-gap and is attributed to `other`. On capped nodes a stream that hits the
-paced deadline while cwnd-limited is counted in egress_streams_abandoned_*,
-not in the cwnd-abort counter (stream_send_abort_cwnd); a cwnd timeout
-(CWND_WAIT_TIMEOUT, 3 s) that comes first is still counted there. The take is PACED_TAKE_BYTES (MAX_PACKET_SIZE); the socket
-returns what the datagram did not use (Socket::send_to_paced), and all of it
-on a failed send. Without a cap the per-connection bucket keeps its old
-reserve-and-sleep path. Everything else goes through plain send_to and is
-charged once sent (a failed send is not charged), into debt.
+Mechanism detail: docs/architecture/transport/rules-reference.md § Node-wide egress cap (#5940 decision 3)
 
-NEVER add a wait to: the listener loop, the handshake tasks
-(gateway_connection / traverse_nat), the keepalive task, outbound_short_message
-(it runs inline in peer_connection_listener, whose drain loop would stop
-polling recv), or anything inside PeerConnection::recv (ACKs, Pong, receipts,
-retransmits, ack_ok). recv is a cancellable select! branch that changes state
-before it sends (answered_connection_ack, receipts taken before the NoOp).
+### Retransmit cap (legacy UDP, #6147)
 
-Unpaced debt is capped at DEBT_LIMIT (1 s at the cap); the rest is forgiven
-(sent uncharged) and counted. Over any interval ending at a paced send the
-node sends at most burst + rate x interval + bytes forgiven in the
-interval. Invariant: nothing is reserved on the NODE cap; a paced sender
-holds no node-wide capacity while it waits, and is charged there only at
-its send (it does hold its per-connection reservation, see above). Gaps
-that reach LONG_WAIT
-(2.5 s) and abandoned streams are counted by what took most of the gap
-(WaitCause: cap, connection = the connection's own bucket, other = cwnd, the
-upstream stream for relayed streams, and the rest): egress_long_waits_<cause>,
-egress_streams_abandoned_<cause>, egress_streams_refused_<cause>. Each has
-its own rate-limited WARN with one line per cause seen since the last, each
-with its count and remedy; the per-stream abandonment line is at debug. The
-cap counts UDP payload, not IP/UDP headers.
-EgressCap::poll_admit is the poll form for a sender that is polled (the QUIC
-endpoint's UdpPoller, #5940): Ready exactly when try_take would succeed at
-that instant (one shared predicate, `admits`), else Pending with a timer on
-the cap's TimeSource, kept in the caller's AdmissionWaiter. The timer is
-STAGGERED: deficit plus one WAKE_DATAGRAM_BYTES of refill per waiter queued
-ahead, so N waiters with one deficit wake one per datagram of refill, oldest
-first, not all N at once. While Pending the cap also holds the caller's
-waker (at most MAX_ADMISSION_WAKERS; past it an entry is dropped WITHOUT
-waking, its waiter keeps its timer); a waiter keeps its queue place across
-polls, and dropping an AdmissionWaiter removes its entry, so a closed
-connection cannot absorb a wake. Bytes given back (a take that sent less, or a failed send)
-wake one held waker per WAKE_DATAGRAM_BYTES (1200, the QUIC datagram) the
-bucket then holds, and none if it holds less, so legacy give-backs cost N
-waiting QUIC connections nothing until a datagram fits; wakers are woken
-after the lock is released, oldest registration first (a FIFO; overflow
-drops the oldest). An admitted waiter took the slot reserved for it, so
-nobody behind it moves; a waiter dropped while queued wakes the next
-MAX_FOLLOWERS_WOKEN_PER_LEAVE (8) behind it so each re-polls to its new
-place (AdmissionQueue::leave), so N closes cost at most 8 N wakes. Waiters
-further back stay up to one datagram late per such drop until they next
-poll. An entry evicted at MAX_ADMISSION_WAKERS wakes nobody. No waiter wakes before
-the bucket can admit it. It takes
-nothing; the QUIC socket takes with
-try_take and sends with DemuxSocket::try_send_to_paced, so its datagram is
-charged once, by the take. Every take is at most one datagram, within the
-burst (QUIC: one segment per transmit, debug-asserted), so the bound above
-holds exactly.
-The cap is built on RealTime even in simulation, because the listener and
-its connections run on RealTime there: a VirtualTime cap would compute
-deficits on another clock than its waiters sleep and time out on. The QUIC
-endpoint runs on the cap's clock for the same reason (bind_udp_listener
-builds both on RealTime in production; tests build both on one
-VirtualTime). In a simulation the endpoint runs on the network's
-VirtualTime, so bind_udp_listener refuses a simulated node with both
-transport-quic and total-bandwidth-limit.
-Tests assert on per-cap EgressCap::stats(), never the global counters.
-```
+- Resends and probes go through `EgressCap::admit_retransmit` with NO await and NO lock (atomics only, with a short `rate_epoch` seqlock spin only during rare live `set_rate` updates; nothing under the `sent_tracker` lock takes a lock). Nothing retransmitted is forgiven; abandonment never asks the cap.
+- A refused RTO resend leaves state UNCHANGED. Do NOT remove the deferral limit `RETX_DEFER_LIMIT_RTOS`: without it a packet is never abandoned and pins flight (#4345).
+- Book a slot only on share refusals, NOT bucket refusals (`share_waiters_wake_once_per_slot_whatever_their_number`).
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § Retransmit cap (legacy UDP, #6147)
 
 ### WHEN modifying congestion control
 
@@ -220,47 +118,14 @@ BEFORE changing LEDBAT++ parameters:
 
 ### Flight-size release invariant (issue #4345)
 
-```
-Flight size has THREE release paths. ACK is the normal one; the other two
-exist so a stream whose ACKs never arrive (lossy path / starved reverse-ACK
-channel) cannot pin flight size at cwnd and stall every subsequent stream
-(the #4345 "cwnd wait timeout" / "no fragments received" failure):
+- Flight size has THREE release paths: ACK, ABANDON (`release_flightsize`), STREAM ABORT (`release_aborted_stream_flightsize` via `SentPacketTracker::drop_stream`). A stream with no ACKs must not pin flight at cwnd.
+- Each in-flight packet is released EXACTLY ONCE: each path REMOVES it from `pending_receipts`.
+- `on_timeout()` MUST NOT change flight size. Do NOT reintroduce a decrement-on-RTO + re-add-on-resend pair (net-zero, never drains a never-ACKed packet).
+- `get_resend` KEEPS the packet in `pending_receipts` so a concurrent `drop_stream` sees it.
+- Resend re-registration MUST use `refresh_sent_packet` (update-only), NOT `report_sent_packet` (resurrects a released packet).
+- Retransmissions MUST stay bounded; never make retransmit infinite.
 
-  1. ACK — report_received_receipts returns the packet size; the recv loop
-     calls on_ack* which decrements flight size.
-  2. ABANDON — after MAX_PACKET_RETRANSMITS with no ACK, SentPacketTracker
-     returns ResendAction::Abandon and the recv loop calls
-     CongestionControl::release_flightsize(len). Bounds the worst case for a
-     black-holed individual packet.
-  3. STREAM ABORT (drop_stream) — when an outbound stream aborts (cwnd-wait
-     timeout, upstream stall/error, or mid-send failure in
-     outbound_stream.rs), release_aborted_stream_flightsize() calls
-     SentPacketTracker::drop_stream(stream_id), which removes ALL of that
-     stream's still-tracked packets and returns their byte total; the abort
-     then release_flightsize(total). This frees the stranded bytes in one
-     shot instead of waiting ~6s for each fragment to abandon individually.
-
-Each in-flight packet is released EXACTLY ONCE across these paths, because
-drop_stream / Abandon / ACK each REMOVE the packet from pending_receipts; a
-packet absent from pending_receipts yields no ack-info and cannot abandon.
-
-  - on_timeout() applies the cwnd loss response only; it MUST NOT change
-    flight size (the timed-out packet is immediately re-sent and stays in
-    flight). Do NOT reintroduce a decrement-on-RTO + re-add-on-resend pair —
-    the recv loop always re-sends on RTO, so that is net-zero and does not
-    drain a never-ACKed packet.
-  - get_resend KEEPS a resent packet in pending_receipts (clones the payload,
-    refreshes send-time in place). This is what lets a concurrent drop_stream
-    (spawned abort task) still see and release an in-flight-being-resent
-    packet. Pure tracker bookkeeping — it does NOT touch flight size.
-  - The recv loop's resend re-registration MUST use refresh_sent_packet
-    (update-only, no-op if the packet was already removed), NOT
-    report_sent_packet (insert-capable). Using the insert path would
-    RESURRECT a packet that a concurrent drop_stream just removed+released,
-    and a later ACK/abandon of that zombie would release its bytes a SECOND
-    time (flight-size under-count). See #4345 stage-2 review.
-  - Retransmissions MUST stay bounded. Do not make retransmit infinite again.
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § Flight-size release invariant (issue #4345)
 
 ### RTO backoff: once per round, reset on ACK (#5795)
 
@@ -285,155 +150,28 @@ MAX_PACKET_RETRANSMITS in seconds.
 
 ### Shadow per-peer RTT registry (issue #4074, Phases 1 + 1.5)
 
-`transport/rolling_rtt_stats.rs` maintains a process-wide
-`SHADOW_RTT_REGISTRY` (`DashMap<SocketAddr, Arc<dyn RttSnapshotProvider>>`)
-populated by `RollingRttStatsHandle` in every `RemoteConnection`. A
-1Hz aggregator spawned from `p2p_impl.rs` (registered with
-`BackgroundTaskMonitor` as `shadow_rtt_aggregator`) emits a
-`shadow_rtt_aggregate` event both as `tracing::debug!` (file-log
-mirror; visible via `RUST_LOG=…=debug` in debug builds, compiled
-out entirely in release builds via the `release_max_level_info`
-feature in `crates/core/Cargo.toml`) and via
-`send_standalone_event_with_peer_id` so it reaches the OTLP
-collector regardless of log level, tagged with the local node id
-so the collector can disaggregate samples per reporting node. All
-five shadow rollups are listed in `telemetry::PERIODIC_EVENT_TYPES`,
-so the telemetry rate limiter admits them without consuming the
-operational cap (#6001). A new emitter belongs on that list only if
-a fixed timer bounds it.
+- Observation only; see the "NEVER read" rule under Phase 1.6. A new periodic emitter goes in `telemetry::PERIODIC_EVENT_TYPES` only if a fixed timer bounds it (#6001).
+- Reference-ping is opt-in (`telemetry.reference-ping-enabled`, default `false`); dev machines and integration tests MUST leave it off (DNS traffic perturbs timing tests).
 
-`transport/reference_ping.rs` runs an analogous 1Hz loop
-(`reference_ping` background task) that probes a fixed external
-target (default `1.1.1.1:53`) over UDP with a synthetic DNS query
-and feeds the RTT into a parallel `RollingRttStats`. It emits
-`shadow_reference_ping` events with the same shape and the same
-local-peer-id tag. The point is to separate "overlay multi-hop
-queueing baseline" (visible only in the per-peer signal) from
-"local uplink contention" (visible in both signals simultaneously),
-which the Phase 1 analysis posted on #4074 showed Phase 1 alone
-cannot answer.
-
-The reference-ping spawn is **opt-in**: gated by
-`telemetry.reference-ping-enabled` (default `false`). Production
-gateway configs set it to `true`; developer machines and
-integration tests leave it off so they don't fire DNS traffic
-from CI runners (which would perturb timing-sensitive multi-node
-tests — see PR #4292 root-cause). The shadow aggregator is
-always-on; only reference-ping is gated.
+Mechanism detail: docs/architecture/transport/rules-reference.md § Shadow per-peer RTT registry (issue #4074, Phases 1 + 1.5)
 
 ### Transport-redesign baseline telemetry (`transport_snapshot`)
 
-`TRANSPORT_METRICS` carries period counters for loss and ACK overhead
-(`packets_sent`, `packets_retransmitted`, `packets_abandoned`,
-`rto_expiries`, `tlp_probes`, `standalone_ack_*`), NAT failure causes
-(`nat_fail_*`, which sum to `nat_traversal_failed_error + _version` with a
-different version/non-version split, plus up to 8 per-attempt
-`nat_fail_samples` per period with the sub-reason and what the attempt saw;
-OUTBOUND traversals only), an endpoint-dependent-mapping signal
-(`observed_addr_*`: each handshake ack's view of our address, compared only
-across DIFFERENT reporters in the same address family, IPv4-mapped v6
-treated as v4; counts only, never the address; per period, so it resets; a
-NAT rebinding between two reporters' reports is indistinguishable from
-EDM), final-ACK timing (`transfers_acked`, `*_transfer_ack_time_ms`) and
-the listener-to-connection queue (`inbound_queue_depth_hwm`, `_drops`) and
-inbound stream refusals / evictions by reason (`inbound_stream_<label>`, one
-per `InboundStreamOutcome`; the never-reset twin feeds the opt-in OTel
-`freenet.transport.inbound_stream_limits`, which must not observe the period
-counters), NAT traversals by why they were started (`nat_attempts_<label>`,
-`nat_established_<label>`, one per `NatAttemptOrigin`, and `origin` on each
-`nat_fail_samples` entry; the origin is threaded internally from each
-`NodeEvent::ConnectPeer` through `OutboundConnector::connect` and
-`ConnectionStart`, never on the wire; a dial to a configured gateway is
-always `gateway`, and `ring_peer_no_transport` is the event loop's dial to a
-ring peer whose transport was lost, since cached-peer joins never dial
-(#5954)), intro packets a non-gateway drops as unknown (`stray_intro_<label>`:
-the exact address's traversal timed out (no_response, undecryptable or
-incomplete; not other failures) in the last 10 s,
-a traversal to another port of the IP is running (endpoint-dependent mapping
-OR another peer behind the same IP, e.g. CGNAT; it cannot tell them apart), or
-neither; the recent failures are a listener-owned table bounded by count and
-TTL, and early evictions are counted in `stray_intro_failures_evicted`) and CONNECT
-joiner dial-queue waits (`dial_queue_wait_<label>`, coarse buckets around the
-3 s punch window) and inbound datagrams by first byte (`demux_<label>`, one per
-`DemuxClass`: `legacy` passes through, `quic` and `other` are counted and
-dropped or, for `quic`, queued for the QUIC ingress; each `quic` one is also
-counted once by what happened to it, `quic_ingress_<label>`, one per
-`QuicIngressOutcome`; see "Socket Abstraction Rules") and outbound datagrams by how the
-node-wide egress cap paced them (`egress_<label>`, one per `EgressDecision`,
-plus `egress_bytes`, `egress_bytes_waited`, `egress_wait_us_sum` / `_max`,
-`egress_long_waits_<cause>`, `egress_streams_abandoned_<cause>`,
-`egress_streams_refused_<cause>`, `egress_debt_hwm_bytes`,
-`egress_debt_forgiven_bytes`; all zero without
-`total-bandwidth-limit`), QUIC upgrade control messages received
-(`upgrade_control_received`), Decline replies held back
-(`upgrade_decline_suppressed`) and hole-punch handshake packets dropped,
-one count per packet, because they were not encrypted under the attempt's
-inbound session key (`handshake_unauthenticated_dropped`), QUIC endpoint deaths
-(`quic_endpoint_down`), panics the QUIC socket adapter caught
-(`quic_adapter_panicked`, once per endpoint; the process keeps running
-and no breaker state is left), QUIC crash-loop breaker trips at startup
-(`quic_breaker_trips`, counted for any abnormal end of a QUIC-enabled run, not
-only a QUIC fault; see `quic/breaker.rs`) and whether the breaker keeps QUIC
-off in this process (`quic_breaker_suppressed`, a state that is never reset and
-is not activity by itself) and QUIC connections this node closed, by close code
-(`quic_close_sent_<label>`, one per `QuicCloseCode`) and the shadow-mode upgrade
-telemetry (below, "Upgrade telemetry"). Each label set is declared once in a
-`labelled_counters!` list, so a new variant needs a snapshot field. Hot
-path writes are single relaxed atomics; `SentPacketTracker` keeps an
-`rto_expiries` count and a bounded per-stream final-ACK watch, both
-observation only.
+- Observation only (single relaxed atomics on the hot path). `CONN_RTT_REGISTRY` is read only by telemetry, NEVER by the data path.
+- Declare each label set once in a `labelled_counters!` list (a new variant needs a snapshot field). The never-reset OTel twin must NOT observe the period counters.
+- `observed_addr_*` counts only, never the address.
+- `inbound_concurrency_*` may justify LOWERING `MAX_UNI_STREAMS`, NEVER raising it; keep its counts under ONE mutex.
+- Phase D's gate reads the SUM of `connect_native_fallback_connected_{joiner,acceptor}`, not the rescue counter (`op_ctx_task::native_path_failed`).
+- Pass the real `DisconnectReason`; `Pruned` only for local topology management.
 
-Per-connection inbound concurrency (`inbound_concurrency_*`,
-`peer_connection/inbound_concurrency.rs`) estimates, at each inbound short
-message and each newly admitted inbound stream, the QUIC uni streams the
-connection would hold: open inbound streams plus packets still queued for it
-plus short messages that arrived within SRTT + 25 ms. Arrival is when the
-listener queued the packet (`InboundPacket::queued_nanos`, on the listener's
-clock, which its connections share), stamped at two sites:
-`try_send_established`, and `forward_handshake_buffered` for packets a gateway
-handshake buffered (those share one stamp, which raises the estimate for a new
-gateway connection). Arrivals are remembered for a fixed 2 s horizon (at most
-1024), so a growing SRTT can count earlier ones again. Per snapshot window
-(`transport_snapshot_interval_secs`, default 30 s) it reports the connections
-sampled (only those that received a short message or had a stream admitted in
-the window), how many peaked at 8 / 16 / 32 / 64 / 128 / 256 or more, and the
-largest estimate (the levels are fixed so the series stays comparable across
-releases; `MAX_UNI_STREAMS` is 64 since 2026-10-26, so `ge_64` counts the
-connections that would reach it, and `ge_128` / `ge_256` are kept for
-continuity); keys are uploaded only when non-zero, and `conns_sampled` is
-the only activity term. It is an estimate built to err high, not a strict
-upper bound; the known undercounts (a sample skipped at a window boundary,
-arrivals older than the horizon or past the 1024 cap, streams the 1024-stream
-budget refused) are listed in the module doc. So `ge_T / conns_sampled` can
-support LOWERING `MAX_UNI_STREAMS` (`quic/config.rs`), never raising it; a
-limit that is too low costs only sender back-pressure. Shadow mode carries no
-data, so it measures nothing about the value; rollout step 3 (data on a slice
-of pairs, see "QUIC rollout") is the first measurement on real QUIC. The gauge says nothing about the memory
-a peer opening streams on purpose can hold (the per-path ceiling's job). `inbound_concurrency_max` is diagnostic
-only (one peer can drive it to the cap with a burst or an inflated RTT). The
-counts sit under one mutex taken only on a connection's first sample of a
-window or a new peak, and by the snapshot, which advances the window and
-drains them together; do not split them back into separate atomics, which
-let a sample racing the snapshot produce rows with `ge_T > conns_sampled`.
+Mechanism detail: docs/architecture/transport/rules-reference.md § Transport-redesign baseline telemetry (`transport_snapshot`)
 
-`CONN_RTT_REGISTRY` (`rolling_rtt_stats.rs`) holds one `ConnRttGauge` per live
-connection (owned by `RollingRttStatsHandle`) for the snapshot's
-cross-connection SRTT / min-RTT percentiles. A connection's snapshot SRTT may
-be an unloaded keep-alive value; for bufferbloat analysis use the per-transfer
-`final_srtt_ms` vs `min_rtt_ms` on `transfer_completed`. Same rule as the shadow
-registry: written from the recv loop, read only by telemetry, NEVER by the
-data path.
+### Release census (`join_versions`, #5940)
 
-Transfer events take `final_srtt_ms` and `total_timeouts` from the
-connection's sent-packet tracker, not the congestion controller (FixedRate
-reports zero RTT/loss), add `min_rtt_ms` and `peak_flightsize_bytes`
-(queueing delay), and report cwnd as null when the controller has no
-bounded window. `Ring::prune_connection` and `NodeEvent::DropConnection`
-take a `DisconnectReason`: pass the real cause (`Timeout` for the idle
-timeout, `NetworkError` for transport failures, `Pruned` only for local
-topology management; the full list is on `DisconnectReason`). Disconnect
-byte totals are this connection's: the ring `Connection` records the
-per-peer totals when it joins and the event reports the difference.
+- Emit only when telemetry is on. `gateway_joins` counts at `complete_gateway_handshake` success, NEVER at intro receipt (spoofable).
+- Labels stay in fixed arrays; no keys, no addresses; in `gateway_joins` (not neighbours) counts 1 to 4 report as `"<5"`; zero counts omitted in both maps.
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § Release census (`join_versions`, #5940)
 
 ### Dashboard bandwidth sampler (#5152)
 
@@ -441,65 +179,22 @@ per-peer totals when it joins and the event reports the difference.
 (`bandwidth_history_sampler`), separate from the shadow telemetry
 above: it reads `TRANSPORT_METRICS.cumulative_bytes_sent/received` into
 a fixed-size, one-minute rate buffer that only the local dashboard's
-Data Transfer chart reads. It does not emit telemetry and nothing on the
-data path reads it. It is registered with `BackgroundTaskMonitor`, and the
-history (`BANDWIDTH_HISTORY`) is process-global like the counters, so
-several nodes in one test process share it: `MIN_SAMPLE_SPACING` and
-reading the counters under the history lock keep two samplers from
-double-counting or wiping the series.
+Data Transfer chart reads, and feeds per-node persisted daily/monthly
+totals (`transport/transfer_totals.rs`, `SharedTransferTotals`) via a
+`Weak` handle so node teardown drops the store cleanly. `SharedTransferTotals`
+flushes atomically to `transfer_totals.json` in the node's data directory via
+`spawn_blocking` serialized by `io_lock` and tracked under `FlushSlot` so
+shutdown drains any in-flight flush without blocking Tokio workers. Neither
+the sampler nor `SharedTransferTotals` emits telemetry or is read on the data
+path. The sampler is registered with `BackgroundTaskMonitor`, and the history
+(`BANDWIDTH_HISTORY`) is process-global like the counters, so several nodes in
+one test process share it: `MIN_SAMPLE_SPACING` and reading the counters under
+the history lock keep two samplers from double-counting or wiping the series.
 
 ### Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 
-`transport/shadow_demand.rs` adds the *demand* side of the floor
-analysis. Three process-wide observation hooks are written from the
-hot send path with a single relaxed atomic add each, and read only
-by the 1Hz aggregator tasks:
-
-- **Outbound class counters** (`record_outbound`): cumulative bytes
-  split into must-flow / short / bulk. `classify()` keys off the
-  `SymmetricMessagePayload` variant — `StreamFragment` is `Bulk`
-  (the only class the token bucket meters, i.e. the only slowable
-  traffic), `ShortMessage` is `Short` (opaque serialized `NetMessage`
-  — small contract op or control plane, unsplittable at the transport
-  layer), and `Ping`/`Pong`/`NoOp`/`AckConnection`/`Upgrade` are
-  `MustFlow`.
-  Tagged at `packet_sending` (covers `ShortMessage` /
-  `StreamFragment`) plus the bypass sites `send_pong`, the
-  keep-alive `Ping`, and the ack-only `NoOp` (`PeerConnection::noop`,
-  untracked since #5795). The split is a classified *subset* of the node
-  total: it excludes retransmits, handshake/intro `AckConnection`, and
-  standalone connection ACKs, which are still counted in
-  `cumulative_bytes_sent` (the `shadow_rate_demand` total) but not the
-  per-class breakdown.
-- **Broadcast-queue depth gauge** (`record_broadcast_queue_depth`):
-  updated by `node/network_bridge/broadcast_queue.rs` under its own
-  queue lock, so the shadow reader never contends on the queue mutex.
-- **Global-bandwidth handle** (`register_global_bandwidth`): a `Weak`
-  to the node's `GlobalBandwidthManager`, registered at construction
-  in `p2p_protoc.rs`, so the demand aggregator can read the effective
-  aggregate rate `R` — present only in global-pool mode
-  (`total_bandwidth_limit` set); null under the default per-connection
-  FixedRate mode.
-
-Two always-on 1Hz tasks (spawned from `p2p_impl.rs`, registered with
-`BackgroundTaskMonitor` as `shadow_demand_aggregator` /
-`shadow_outbound_class_aggregator`) emit `shadow_rate_demand`
-(achieved throughput vs `R`, active-connection count, broadcast-queue
-depth) and `shadow_outbound_class` (the must-flow / short / bulk byte
-split). Same OTLP shape and peer-id tagging as `shadow_rtt_aggregate`.
-
-`transport/shadow_iface_tx.rs` adds the OS-interface counter: a 1Hz
-read of Linux `/proc/net/dev` summing non-loopback `tx_bytes`, emitting
-`shadow_iface_tx` with the derived `op = total_tx − freenet_own_tx`
-(`freenet_own_tx` = `TRANSPORT_METRICS.cumulative_bytes_sent`). It is
-**opt-in and best-effort**: gated by `telemetry.iface-tx-enabled`
-(default `false`, same gating as reference-ping); if `/proc/net/dev`
-is unavailable the tick is silently omitted, never blocking.
-
-The class tagging is the only Phase 1.6 hook that touches the hot send
-path; it is a single relaxed atomic add per packet (no allocation, no
-lock, no blocking). Everything else is read from the separate
-aggregator tasks.
+- `record_outbound` is the only Phase 1.6 hot-path hook: one relaxed atomic add, no allocation, lock or blocking. The broadcast-queue gauge updates under its own lock.
+- `shadow_iface_tx` is opt-in (`telemetry.iface-tx-enabled`).
 
 ```
 NEVER read SHADOW_RTT_REGISTRY, cross_connection_median_inflation,
@@ -509,68 +204,25 @@ production data path (rate limiter, retry, congestion control). The
 hot path only WRITES the cheap class counters; all reads happen in
 the aggregator tasks. They exist only for the staged rollout in
 #4074:
-  Phase 1   → observation only — per-peer overlay RTT (current)
-  Phase 1.5 → observation only — adds reference-path RTT + peer_id
-              tagging so signals can be disaggregated per node and
-              the overlay-vs-uplink confound can be tested
-  Phase 1.6 → observation only — adds outbound demand vs R, broadcast
-              queue depth, OS interface tx (op = total − own), and the
-              must-flow-vs-bulk outbound split
-  Phase 2   → shadow controller, still no behaviour change
-  Phase 3   → opt-in flag
-  Phase 4   → default switch only after Phase 3 shows improvement
+  Phases 1, 1.5, 1.6 → observation only
+  Phase 2 → shadow controller, still no behaviour change
+  Phase 3 → opt-in flag
+  Phase 4 → default switch only after Phase 3 shows improvement
 ```
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § Shadow demand / queue / OS-counter / class telemetry (Phase 1.6)
 
 ## Connection Lifecycle Rules
 
 ### WHEN establishing connections
 
-```
-NAT traversal:
-  1. Send multiple intro packets — `NAT_TRAVERSAL_MAX_ATTEMPTS` (40 in release builds, 10 under `cfg(test)`) at a ~250 ms cadence (200 ms receive wait + 50 ms `INITIAL_INTERVAL`), capped by a 3 s `overall_deadline` (so ~12 attempts at production settings)
-  2. Use exponential backoff: 50ms → 300ms → 1s → 5s
-  3. First relay observes external address (ObservedAddress msg)
-  4. Rate limit: 1 intro packet/second per source IP
-  5. Gateway ramp-up: 5/s for 30s, 20/s for 2min, unlimited after
-     (prevents thundering herd after gateway restart)
+- Intro rate limit 1 packet/second per source IP; gateway ramp-up 5/s for 30s, 20/s for 2min, unlimited after.
+- Send multiple intro packets (`NAT_TRAVERSAL_MAX_ATTEMPTS`, 3 s overall deadline), backoff 50ms->300ms->1s->5s; the first relay observes our address (`ObservedAddress`).
+- A failed intro `send_to` counts as a lost datagram, NOT an abort; one-shot acks fail via `SendFailed` (#5871). NEVER map a send error to `ChannelClosed`.
+- Hole-punch completion (`traverse_nat` RemoteInbound) only on a packet under this attempt's inbound session key; drop others (`handshake_unauthenticated_dropped`) WITHOUT sending.
+- Restart detection (all peers, not just gateways): an intro on an established connection is decrypted (1/sec per IP); if valid, tear down the stale session and accept a fresh handshake (#3671).
 
-Handshake send failures (#5871):
-  → In the intro resend loop a failed `send_to` counts as a lost datagram,
-    not an abort. When the attempt runs to its deadline, it ends with
-    `SendFailed` if the last send failed, and the final warn carries
-    `failed_sends` and the last OS error either way.
-  → The gateway success ack and the joiner's final ack are one-shot and fail
-    via `SendFailed` at once. The best-effort version-mismatch ack only
-    logs, so the peer is still recorded as outdated.
-  → Never map a send error to `ChannelClosed`.
-
-Hole-punch completion (traverse_nat's RemoteInbound arm, the side that
-answered the remote's intro):
-  → Completes only on a packet encrypted under this attempt's inbound
-    session key. The success ack is unchanged here; a follow-up changes it.
-  → Any other packet is dropped and counted once per packet
-    (`handshake_unauthenticated_dropped`). The attempt goes back to
-    receiving without sending, within the current receive window, so
-    dropped packets cause no extra acks and do not delay the paced ones.
-    It stays pending until a packet under the key arrives or the
-    deadline passes.
-  → Every release encrypts the packets that complete this arm under that
-    key, so the check needs no version gate and no wire change. Tests run
-    a peer with the earlier rule (complete on any non-intro packet)
-    through LEGACY_HANDSHAKE_COMPLETION to check interop both ways, and
-    REMOTE_INBOUND_COMPLETIONS records which peer completed in this arm.
-  → Its logs, like every traverse_nat log, carry direction = "outbound"
-    even though this side is answering; the drop log adds
-    arm = "remote_inbound".
-
-Restart detection (all peers, not just gateways):
-  → If an intro packet arrives on an established connection, attempt
-    asymmetric decryption (rate-limited to 1/sec per IP).
-  → If valid: the remote peer restarted. Tear down stale session and
-    accept a fresh handshake (server-side, same as gateway_connection).
-  → This lets restarted peers reconnect via existing NAT holes without
-    full gateway re-bootstrap (#3671).
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN establishing connections
 
 ### WHEN maintaining connections
 
@@ -589,109 +241,25 @@ Keep-alive:
 
 ### WHEN changing receipts / acks (#5795)
 
-```
-Which packets earn a receipt is decided by `receipt_policy` in
-peer_connection.rs. A receipt is only useful for a packet the SENDER
-tracks for retransmission:
-  → Ping / Pong: never acked (every release sends them untracked).
-  → AckConnection*: acked on every arrival but NOT recorded for dedup.
-    Earlier releases track a gateway's success ack at packet id 0 and need
-    the receipt; they also give their first data packet id 0, so recording
-    it would drop that packet as a duplicate. Our own data starts at
-    FIRST_DATA_PACKET_ID (1) on every path and no handshake ack is tracked
-    on a connection, because a receipt for id 0 (sent for every connection
-    ack, including a handshake ack resent across our completion) would
-    otherwise be credited to our first data packet: a false RTT sample and
-    a lost packet never retransmitted. DO NOT start data at 0 again.
-    Answering a connection ack with `ack_ok` happens at most ONCE per
-    connection: the reply is itself an AckConnection, so answering every
-    one loops forever between two peers.
-  → ShortMessage / StreamFragment / Upgrade: acked within
-    ACK_CHECK_INTERVAL (100 ms), and RE-ACKED when a duplicate arrives (a
-    duplicate means our receipt was lost). A duplicate is never delivered
-    (or, for Upgrade, processed) twice.
-  → NoOp: acked only for a remote below UNTRACKED_ACK_NOOP_MIN_VERSION
-    or of unknown version (old releases track their ack-only NoOps).
-    From a remote at/above the floor it is fire-and-forget.
-  → Receipts that do not fit beside a payload go in separate untracked
-    NoOps with FRESH ids; only the payload is tracked under its id.
-  → Our own ack-only NoOps (`PeerConnection::noop`) are NEVER tracked
-    and never touch flight size. Receipt reliability comes from the
-    remote retransmitting + our duplicate re-ack, as TCP does for a
-    lost pure ACK.
+- Ping / Pong are never acked. `AckConnection*` is acked on every arrival but NOT recorded for dedup; `ack_ok` answered at most ONCE per connection (else loops).
+- DO NOT start data at 0 again: data starts at `FIRST_DATA_PACKET_ID` (1) so an id-0 receipt is never credited to our first data packet.
+- `ShortMessage` / `StreamFragment` / `Upgrade` are acked within `ACK_CHECK_INTERVAL` and RE-ACKED on duplicate; never delivered twice. DO NOT stop re-acking duplicates: the only recovery for a lost receipt.
+- DO NOT make ack-only NoOps tracked again (`PeerConnection::noop`), and DO NOT ack NoOps from a remote at/above `UNTRACKED_ACK_NOOP_MIN_VERSION`: restores the ack-of-ack ping-pong.
+- NoOp is acked ONLY for a remote below `UNTRACKED_ACK_NOOP_MIN_VERSION` or of unknown version. Receipts that do not fit beside a payload go in separate untracked NoOps with FRESH ids.
+- `report_received_receipts` emits ack-info ONLY for ids still in `pending_receipts`, so receipts for untracked ids never touch flight size.
 
-DO NOT make ack-only NoOps tracked again, and DO NOT ack NoOps from a
-capable remote: either restores the ack-of-ack ping-pong that cost
-~5 pps per direction on every connection, idle ones included.
-DO NOT stop re-acking duplicates: it is the only recovery for a lost
-receipt now that acks are untracked.
-A receipt for an id we no longer track (an old peer acking our
-untracked NoOp, a re-ack of an already-released packet) is routine.
-report_received_receipts must keep emitting ack-info ONLY for ids still
-in pending_receipts, so such receipts never touch flight size.
-NAT keepalive does NOT depend on any of this: the keepalive task's
-5 s Ping (and the remote's Pong) keeps every mapping open.
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN changing receipts / acks (#5795)
 
 ### QUIC upgrade control message (#5940 step e1)
 
-```
-SymmetricMessagePayload::Upgrade(UpgradeControl) is bincode index 7,
-appended after AckConnectionV2. UpgradeControl is Offer { attempt, caps },
-Accept { attempt } or Decline { attempt, reason }.
+- `SymmetricMessagePayload::Upgrade` is bincode index 7; APPEND ONLY at both levels (`pre_upgrade_variants_keep_their_wire_bytes`). NEVER append a field to an existing variant (e1 silently ignores trailing bytes); new data goes in a new caps-gated variant.
+- Send only when `may_send_upgrade(remote_version)` (unknown fails closed; the decoder ships a release first, since peers <= 0.2.147 panic on an undecodable payload). An Offer also needs `may_offer_upgrade`. A reply to a received Offer needs no gate. The floor follows the wire-gated-floor rule in docs/RELEASING.md (`QUIC_UPGRADE_SHIPPED_IN`).
+- NEVER close the connection over an Upgrade message. At most one Decline per connection per `DECLINE_INTERVAL` (`DeclineGate`).
+- `DeclineReason` wire values: 1 Disabled, 2 Backoff, 3 Busy, 4 NotReady; any other value is a decline with no stated reason. Append only.
+- With QUIC off, send the Decline from recv's loop via `pending_decline` (cleared after the send), NOT in `process_inbound` (a cancelled send loses the Offer).
+- Do NOT send Upgrade, or any new payload, on the handshake path or before the connection is acknowledged (`traverse_nat` joiner decodes with `?`).
 
-A node that receives one acks it like a ShortMessage, counts it
-(upgrade_control_received in transport_snapshot) and never closes the
-connection over it. With upgrades (see "Upgrade driver") it goes to the
-session's driver. Without them an Offer gets Decline{Disabled} and an Accept
-or a Decline is dropped.
-
-At most one Decline per connection per DECLINE_INTERVAL (45 s, below the shortest uncharged retry of 48 s), on the
-connection's clock (quic/upgrade/driver.rs DeclineGate; the same type on
-PeerConnection with QUIC off and in the driver with QUIC on). A Decline is
-tracked and retransmitted, and each Offer under a new packet id would otherwise
-get its own. One held back is counted by the gate (upgrade_decline_suppressed)
-and costs the offerer NoReply after OFFER_TIMEOUT, which takes a normal backoff,
-including where the reason would have been uncharged (Busy, NotReady, Backoff).
-With QUIC off the reply is not sent in process_inbound: the Offer is already in
-the dedup window, so a cancelled send would lose it. pending_decline holds the
-attempt, the top of recv's loop sends it, and it is cleared only once that send
-has finished, so a cancelled recv sends it on its next call. A failed send is
-not tried again.
-
-Version gate: send it only when may_send_upgrade(remote_version) is true,
-i.e. the remote is at or above QUIC_UPGRADE_MIN_VERSION (0.2.149). None
-(unknown) fails closed. Peers at or below 0.2.147 panic on a payload they
-cannot decode and 0.2.148 drops it, so the decoder must ship in a release
-before any release sends the message. A reply to a received Offer needs no
-gate. The floor follows the wire-gated-floor rule in docs/RELEASING.md
-(QUIC_UPGRADE_SHIPPED_IN marker).
-
-An Offer also needs may_offer_upgrade(remote_version): the remote is at or
-above QUIC_UPGRADE_NEGOTIATES_IN, the first release that answers one (a peer
-below it decodes an Offer and ignores it). It is (0, 2, 154), recorded in
-QUIC_UPGRADE_NEGOTIATES_SHIPPED_IN. Nodes below it report a version below the
-floor and do not
-offer to each other.
-
-Decline reasons (DeclineReason, wire values): 1 Disabled, 2 Backoff, 3 Busy,
-4 NotReady (no peer key from a promotion yet, or an attempt in progress). Any
-other value is a decline with no stated reason.
-
-Append only, at both levels: a new SymmetricMessagePayload variant goes
-after the last one, and existing variants keep their bytes
-(pre_upgrade_variants_keep_their_wire_bytes). A new UpgradeControl variant
-cannot be decoded by an e1 node, so it may be sent only behind a caps bit
-the receiver advertised; receivers ignore caps bits they do not know.
-Never append a field to an existing variant: bincode accepts trailing
-bytes, so an e1 decoder silently ignores it. New data goes in a new
-caps-gated variant.
-
-Not on the handshake path: in traverse_nat (connection_handler.rs) the
-joiner decodes with `?`, so an undecodable packet there still aborts the
-traversal. A sender must not send Upgrade, or any other new payload, before
-the connection is acknowledged (a constraint for e5).
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC upgrade control message (#5940 step e1)
 
 ### WHEN closing connections
 
@@ -720,33 +288,40 @@ Intro packet rate limiting:
 
 ### WHEN using token bucket
 
-```
-Rate calculation on every rate update (peer_connection::paced_rate; #6047):
-  final_rate = min(cc_rate, global_pool_rate)        with total-bandwidth-limit
-  final_rate = min(cc_rate, bandwidth_limit)         else, if bandwidth-limit set
-  final_rate = cc_rate                               otherwise
-  A configured limit only lowers the rate, never raises it above cc_rate.
-  bandwidth_limit is the config after NetworkApiConfig::transport_bandwidth_limit
-  (effective_bandwidth_limit, called once in p2p_protoc and pinned there by a
-  config.rs test): 0 = unset, ignored under any total-bandwidth-limit, and
-  raised to MIN_BANDWIDTH_LIMIT (2 x MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC,
-  64 KiB/s) if lower: near the receiver's age-limit rate, long streams fail.
-  The bucket's INITIAL rate comes from peer_connection::initial_paced_rate at
-  the three connection setup sites (global share as is, else cc_rate lowered
-  to bandwidth_limit) and fixes the bucket's capacity (initial_rate / 10) for
-  the connection's life, so a bandwidth-limit above cc_rate must NOT raise it
-  (#3702 burst). The global share is still taken as is, as before #6047.
-  Only stream fragments draw on the bucket; short messages, ACKs and
-  retransmits are unpaced.
+- `paced_rate`: `min(cc_rate, global_pool_rate)` with `total-bandwidth-limit`, else `min(cc_rate, bandwidth_limit)`, else `cc_rate`. A limit only lowers the rate, never raises it above `cc_rate` (#6047).
+- The bucket's INITIAL rate (`initial_paced_rate`) fixes its capacity for the connection's life, so a `bandwidth-limit` above `cc_rate` must NOT raise it (#3702). Only stream fragments draw on the bucket.
+- A `total-bandwidth-limit` of 0 is unset for BOTH transports (`a_total_of_zero_paces_neither_transport`).
+- A configured `bandwidth-limit` is raised to `MIN_BANDWIDTH_LIMIT` (64 KiB/s): near the receiver's age-limit rate long streams fail. `total-bandwidth-limit` has no such floor.
+- QUIC window cap (`recycle::CappedCubic`): window = min(Cubic, max(rate x RTT, `window_floor`)); `window_floor` = 2401 B (two datagrams + 1 byte; quinn refuses a send at in_flight + bytes >= window, so 2400 would admit one datagram), NEVER lower. No limit or before the first ack = Cubic's window.
+- QUIC path pacer (`LimitPacer`): NOT the UDP stream bucket (FixedRate would pace QUIC below a higher limit). One-packet Shorts and control frames are not charged.
+- A pacer write uses `reserve_within` bounded by the send's current deadline (`SendProgress::time_left`, not the connection window); a refusal ends the send `NotOpened(Paced)` / `Failed(Paced)`.
+- A pacer refusal is never a stall-count timeout and a pacer wait is NOT progress: a dark paced path still goes suspect (`pacer_refusals_never_count_and_a_dark_paced_path_still_closes`).
+- A message the pacer refused that UDP then sent is charged to the pacer as debt, bounded by `FALLBACK_DEBT`.
+- Reserve BEFORE sending; block if insufficient.
 
-Token reservation:
-  → Reserve BEFORE sending
-  → Block if insufficient tokens
-  → RTT-adaptive update interval
-  → With the node-wide egress cap, capped stream senders also reserve (in
-    order) and keep the reservation until the node-wide take succeeds,
-    giving it back if the fragment is not sent; see "Node-wide egress cap"
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN using token bucket
+
+### WHEN admitting native joiners at a gateway (#5940, A7b; on since the floor release, `GATEWAY_NATIVE_ADMISSION`)
+
+- A joiner is charged against the QUIC path cap from admission (`JoinerCharge`). Do not add a parallel joiner counter: paths and joiners share ONE unit total in `QuicPathPermits`.
+- Joiners together hold at most 1/`JOINER_SHARE_DIVISOR` of the units; the join window counts from the hub queueing the join.
+- Until the hub attaches the cap (`attach_joiner_cap`) every attempt is ignored: fails closed.
+- Order in `EndpointCore::admit`: Retry, per-address, global, THEN cap charge, THEN allow-set; a refusal drops the ticket and charge (`with_admission_off_no_joiner_is_charged`).
+- Unpromoted joiners share one slice of the ingress queue (`QUIC_INGRESS_JOINER_DATAGRAMS`), not per-source or per-IP; record the slot per datagram (`joiner_slot`).
+- Never `std::mem::forget` a charge or a mark: a leaked charge shrinks the cap for the process life.
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN admitting native joiners at a gateway (#5940, A7b; on since the floor release, `GATEWAY_NATIVE_ADMISSION`)
+
+### WHEN a joiner dials a gateway natively (#5940, phase B; on since the floor release, `GATEWAY_NATIVE_JOIN_PERCENT`)
+
+- The joiner alone decides, in the handshake driver (`plan_gateway_join`); not in the connect op or event loop.
+- Fallback to the ordinary UDP dial is unconditional and immediate; nothing is sticky. Gateway join failures only start that gateway's own cooldown.
+- `setup::join_native` is always the client and never punches; count its ends as `gateway_native_join_*`, never `connect_native_setup_*`.
+- A gateway hands a completed native join to the node (`QuicUpgrades::hand_off_join`): a full queue or no node closes it (`quic_gateway_admission_handoff_full`), and so does a join that finished after an endpoint rebuild replaced its stack (`stack_gone`). Every stack the listener builds, the first and each rebuilt one, gets the same hand-off. The handed-over connection holds the joiner's charge until the node promotes it under the proven key (`set_peer_identity` calls `JoinerCharge::promote`) and drops it with the connection; never leak it. Do not mark a gateway in the index before it runs a release with this hand-off: an older gateway closes a completed join after the Hello, and a joiner whose setup succeeded has no fallback.
+- The zombie sweep keeps an unpromoted transport its remote still uses (a request within 90 s), up to `link_use_exempt_global_cap` = `max_connections / 2` across all remotes and 2 per IP. A transport whose remote sent a ConnectRequest in the last 120 s (`CONNECT_REQUEST_PROTECTION`) is spared from the global cap, bounded to half the cap so links in use keep the rest. The cap applies to every node, not only gateways. A cap eviction closes a native transport with CONNECTION_CLOSE; a legacy UDP transport has no close message.
+- The node binds a native join to its proven key WITHOUT promoting it (`connection_lifecycle::accept_native_join`): the connect op promotes it at ConnectPeer, and a ConnectRequest naming another key closes it. Never pass a native join to `handle_successful_connection` with `Some(peer)` (on a gateway that promotes it into the ring before CONNECT accepts it). A proven native join skips the UDP survivor rule (a newer native join for the same key replaces the older; one beside a UDP entry is held, `hold_native`), and one that sends no request within `NATIVE_JOIN_REQUEST_WITHIN` (5 s, a one-shot timer: the zombie sweep's 30 s tick is too coarse) is closed.
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN a joiner dials a gateway natively (#5940, phase B; on since the floor release, `GATEWAY_NATIVE_JOIN_PERCENT`)
 
 ## Backoff, Jitter, and Recovery Rules
 
@@ -826,1209 +401,258 @@ update this section.
 
 #### Inbound packets pass through `DemuxSocket`
 
-`bind_udp_listener` (`connection_handler.rs`) binds `DemuxSocket<S>`
-(`transport/demux.rs`), so every socket the listener reads, real or
-`SimulationSocket`, splits inbound datagrams by first byte: `0x01` / `0x02`
-(the UDP transport's own type bytes) pass through unchanged, a byte with a
-`0xC0` bit set is QUIC-shaped, anything else (including an empty datagram) is
-other. QUIC-shaped and other datagrams are counted (`demux_<label>`) and
-dropped. The QUIC rule is exact only with QUIC bit greasing (RFC 9287)
-disabled. Tests that inject a hand-written socket straight into the listener
-bypass the wrapper.
+- `DemuxSocket` (`transport/demux.rs`) splits by first byte: `0x01`/`0x02` pass, `0xC0` bit set is QUIC-shaped, rest dropped. Exact ONLY with QUIC bit greasing (RFC 9287) off.
+- The listener stays the ONLY reader of the UDP socket; never add a second QUIC reader (`enable_quic_ingress` queue exists for that).
+- Fill the ingress queue with `try_reserve`, never a waiting send, so a slow endpoint cannot stall the listener; keep `QUIC_INGRESS_QUEUE_BYTES` in `declared_cache_ceiling`.
+- Queue only allow-set sources (`allow_quic_source`) so probers get no QUIC reply; per-source cap and `QUIC_INGRESS_QUIET_RESERVE` keep one source from starving others; native joiners use `QUIC_INGRESS_JOINER_DATAGRAMS`, never the reserve.
+- `QuicSourcePermit` keeps an address allowed; set capped at `QUIC_ALLOWED_SOURCES_MAX`; `allow_existing_quic_source` only for an address allowed now, so `accept` cannot resurrect a dropped one. The endpoint holds one permit per connection until quinn reports it closed (#5922).
+- Gateway native admission (`quic/admission.rs`, #5940 A7b) is ON since the floor release (`GATEWAY_NATIVE_ADMISSION` true, no runtime kill switch): call `enable_gateway_admission` ONLY inside `admission::enabled_at` (`the_node_enables_admission_only_behind_the_switch`). EVERY gateway configured `prefer` admits from release day, in the index or not (a `shadow` or `off` gateway does not: native joins carry data, `shadow` keeps data on UDP; `admit_native_joins_if_on` takes the mode from `quic_policy`): `enabled_at` reads only `is_gateway` and the constant, and no gateway reads its own `GatewayConfig.native`. The index mark only steers which gateways default joiners dial natively. Operator lever for a quinn advisory: `transport-quic = "off"` on that gateway (no QUIC endpoint is built), available only while `breaker::UDP_FALLBACK` is true.
+- `EndpointCore::accept_attempt`: Retry first, then rate limits, then charge the joiner to the path cap (`try_acquire_joiner`), then `allow_joiner`. A ticket dropped before handshake MUST be `refunded`; a panicking join is counted, never kills `quic_gateway_joins`.
+- The listener calls `RecvErrorTracker::on_success` for `Diverted` datagrams too (`Socket::recv_classified`), or diverted QUIC traffic would end it.
+- The wrapper charges outbound to the egress cap; a new send site must not wait unless it is a pacing point.
 
-For a QUIC endpoint on the same port (#5940), `enable_quic_ingress` gives the
-wrapper a bounded queue (`QUIC_INGRESS_QUEUE_DATAGRAMS`, a declared byte
-budget `QUIC_INGRESS_QUEUE_BYTES` in `declared_cache_ceiling`) of QUIC-class
-datagrams with their source. The listener stays the ONLY reader of the UDP
-socket and fills the queue with `try_reserve`, never a waiting send, so a slow
-endpoint costs dropped QUIC datagrams and never stalls the listener. Only
-sources on the allow-set (`allow_quic_source`, normalized addresses) are
-queued; the rest are dropped, so a prober gets no QUIC reply. One source
-holds at most QUIC_INGRESS_PER_SOURCE_DATAGRAMS (a quarter) of the queue, so
-one allowed or spoofed-allowed source cannot starve the other connections.
-The trade-off: a lone bulk peer, with no other connection competing, still
-gets only a quarter of the queue, so a burst larger than 256 datagrams that
-the endpoint has not yet drained is dropped (`_source_full`) even when the
-rest of the queue is empty.
-`allow_quic_source` returns a QuicSourcePermit: the address stays allowed
-while a permit for it is alive, and the set holds at most
-QUIC_ALLOWED_SOURCES_MAX addresses (past it, `allow_quic_source` refuses; a
-new address reserves its place atomically). `allow_existing_quic_source`
-grants another permit only for an address allowed at that moment, in one
-step, so `accept` cannot bring back an address whose last permit was just
-dropped.
-The QUIC endpoint holds one permit per connection until quinn reports the
-connection closed, whatever closed it, and dropping its connection handle
-closes it; an address on the set is bounded by its connection's life, which
-inherits the #5922 gap for a connection held open indefinitely. Each
-QUIC-class datagram is counted as `quic_ingress_forwarded`, `_not_allowed`,
-`_queue_full`, `_source_full` or `_no_ingress` (no ingress enabled, its
-receiver gone, or disabled; every node with `transport-quic` off). The QUIC
-endpoint enables the ingress through `with_quic_ingress`, which disables it
-again (allow-set emptied and closed) if the endpoint cannot be built, so a
-failed `shadow`/`prefer` bind leaves the socket as with QUIC off.
-
-Socket-health signal: the listener reads through `Socket::recv_classified`,
-which `DemuxSocket` answers with `Datagram` for a legacy datagram and
-`Diverted` for one it consumed. The listener calls
-`RecvErrorTracker::on_success` for both, so any datagram the socket delivered
-resets the unclassified-error run that would end the listener. Do not move the
-QUIC read onto a second reader of the socket; the ingress queue exists so
-there is one.
-
-The same wrapper charges outbound datagrams to the node-wide egress cap (see
-"Node-wide egress cap" above). A new send site needs nothing to be charged;
-it must not wait unless it is a pacing point.
+Mechanism detail: docs/architecture/transport/rules-reference.md § Inbound packets pass through `DemuxSocket`
 
 #### QUIC endpoint (`transport/quic.rs`, #5940 step c2)
 
-`transport-quic` (config key, `off` by default, `shadow` or `prefer`) decides
-whether `bind_udp_listener` builds a quinn endpoint over the DemuxSocket.
-`prefer` negotiates data with the release's share of pairs ("Data slice" below;
-`upgrade::policy::log_startup` reports the share at INFO once per node). No code
-sends data on a path yet, so `prefer` differs from `shadow` only by that bit. The
-release that makes `prefer` carry data must say in its notes that existing
-`prefer` configs start carrying data. Off: no endpoint, no QUIC ingress, nothing
-changes. QUIC must stay off by default on Windows until the crash-loop
-breaker works there (#6031). Shadow or prefer: the endpoint is built
-with the node's QUIC identity (below) and an EMPTY allow-set, so nothing
-reaches it and it sends nothing; the listener holds it, with the queue of
-its accept loop (below), which hands on no attempt while the allow-set is
-empty. An upgrade adds a peer to the allow-set ("Upgrade driver" below).
+Modes and config
+- The `transport-quic` default (`QuicMode::default_mode`) is read, NEVER written to config.toml, so unset nodes follow their release (default-off release = kill switch).
+- An unknown `transport-quic` value is off with a warning, NEVER an error: a crash-loop rollback must start with a later release's value. `off` is deprecated (WARN).
+- Emergency stop (RELEASING.md): `QUIC_DATA_RAMP_START = None` plus default mode back to shadow (Linux/macOS) / off; edit `QuicMode::default_mode` and `the_default_mode_is_prefer`. It does not reach a node that ever ran with `--transport-quic` or `FREENET_TRANSPORT_QUIC` (that value is saved to config.toml).
+- `shadow`/`prefer` start with an EMPTY allow-set until an upgrade adds a peer; a failed endpoint build runs QUIC off.
+- `quic-max-paths` is stored as text (`lenient_count`); a bad value is ignored, never stops the node.
 
-Upgrade state machine (`quic/upgrade/machine.rs`, #5940 step e5a-5a):
-UpgradeMachine::step(Inputs { now, sample, policy }, Event) returns
-the Actions for the caller to carry out. It does no I/O and reads no clock:
-now comes from the connection's TimeSource, sample is a GlobalRng draw in
-0..1. The caller sends Event::Tick at UpgradeMachine::deadline(). The module
-doc has the transition table.
-  Roles: the higher key is the server and the only side that offers. A role
-  comes only from Event::Promoted, so a transport holding no peer key, or one
-  whose promotion sent no key, is not eligible (it answers an Offer with
-  NotReady). Equal keys have no role and the machine is Off.
-  Offer: after promotion plus 2 to 10 s, only if may_offer_upgrade, and only
-  with a permit from QuicPolicy::admit. allow_peer runs before the Offer is
-  sent, and the caller then reports Event::OfferSent, which is what records
-  Outcome::Offered, so a refused allow_peer is not counted as an offer. A
-  permit is held inside the Setup and Active states, so leaving them returns
-  it. At the path limit the server does not offer and is not charged (retry
-  after 60 s, jittered); a client answers Busy.
-  Timeouts: Offer 10 s, connecting 10 s, waiting for the other side's control
-  frame 10 s (two Ready/ReadyAck sends of 5 s each), Protocol{0x1} recheck 1 s.
-  Established: the client on Ready, the server on ReadyAck. Ready carries the
-  attempt id; a frame or report for any other attempt changes nothing.
-  Backoff: 60 s doubling to 1 h, 1 h after an identity mismatch, all +/-20%
-  (util::backoff::ExponentialBackoff; TrackedBackoff reads the clock, so it is
-  not used here). A longer pending backoff is not shortened. Only a path that
-  lasted STABLE_PATH (10 min) clears the failure count, also when the session
-  or endpoint ends it, so a path that keeps dying soon after it comes up is
-  retried less often.
-  Session end: from Setup, Rechecking or an Active path younger than
-  STABLE_PATH, SessionEnded takes a normal backoff, because the session of a
-  restarted peer is replaced before its old QUIC connection reports anything.
-  A failure that already charged left the machine in Idle, so it is not
-  charged twice. An endpoint ending, or a SessionEnded with the endpoint read
-  as Down, charges nothing.
-  Uncharged: a Decline of Busy, NotReady or Backoff and a full allow-set retry
-  after 60 s (jittered) and leave the failure count. So a peer that stays
-  NotReady or in its own backoff is offered to once per 60 s while that lasts.
-  Disabled and an unknown reason take the normal backoff.
-  Across sessions: BackoffSeed { failures, retry_at } carries the count and the
-  next attempt's time. UpgradeMachine::backoff_seed reads it, after stepping
-  SessionEnded, and Event::Promoted takes it, since an inbound session has no
-  key until promotion and its machine must exist before that to answer an
-  early Offer. A later promotion's seed is ignored. retry_at is cut to
-  SEED_WAIT_MAX (72 min, the longest delay with the most jitter) and the count
-  is dropped once retry_at is more than BACKOFF_MAX in the past, since the
-  seed may come off a clock with another epoch. A promotion's first offer waits
-  for the later of the seed and its own delay. e5a-5b must carry it per peer key
-  across a replaced session, or a session that flaps retries at session rate.
-  Failures: close codes 1, 3, 4 and 5, a lost connection, an idle timeout and a
-  deadline each mean fallback plus normal backoff, then a new offer. Never a
-  permanent downgrade. Identity: close code 2 received, or Event::IdentityMismatch
-  (closes with IDENTITY_MISMATCH). A TLS failure during the handshake
-  (Refused{Handshake}) takes the normal backoff.
-  A failed Ready or ReadyAck send: a lost connection takes the path of
-  Event::PathFailed, attributed against the endpoint first (the kind in
-  BoundedSend is not attributed; a PathFailed's is), and a stop from the peer
-  is one stream's and changes nothing. A send that timed out or never left the
-  node is a normal failure.
-  Protocol{0x1}: the attempt's resources go at once, then up to 1 s for the
-  endpoint to read Down. If it does, fallback_endpoint_down and no backoff; if
-  not, a normal backoff.
-  Control frames refused during setup: UnknownVersion and UnknownType close at
-  once with CONTROL_REFUSED and a normal backoff, so the sender does not wait
-  for its setup timeout. WrongLength and Empty wait for the deadline. Once
-  active, a refused frame leaves the path alone.
+Upgrade state machine (`quic/upgrade/machine.rs`)
+- `UpgradeMachine::step` does NO I/O and reads NO clock (`now` from TimeSource, `sample` from GlobalRng).
+- Only the higher key (server) offers; roles come only from `Event::Promoted`; equal keys = Off.
+- `allow_peer` runs BEFORE the Offer, then the caller reports `Event::OfferSent`; at the path limit the server does not offer and is not charged.
+- Frames for another attempt id change nothing; repeated/older Offers get no reply; a client never tears a path down for an Offer; a server receiving one records `role_conflict`.
+- Backoff uses `ExponentialBackoff`, NOT `TrackedBackoff` (reads the clock); a longer pending backoff is never shortened; only a path lasting `STABLE_PATH` clears the failure count.
+- `SessionEnded` takes normal backoff unless already charged (never twice); endpoint Down charges nothing; session-end shut-off closes with `SESSION_ENDED` (6), others DOWNGRADE.
+- Disabled and an unknown decline reason take the NORMAL backoff. Busy/NotReady/Backoff declines and a full allow-set are uncharged; failures (close codes, lost connection, idle, deadline) mean fallback + backoff, NEVER a permanent downgrade. Codes 9/10 are native-only.
+- Off is FINAL for the session: no re-offer, no charge except from a session end.
+- `BackoffSeed` (`backoff_seed` after `SessionEnded`, taken by `Promoted`) carries backoff across replaced sessions; clamp `retry_at` (`SEED_WAIT_MAX`, `BACKOFF_MAX`).
+- Caller contracts: report `OfferSent` before any reply; end/file any older session for the key BEFORE `Promoted` on the new one and never let an older seed replace a newer; use the listener's clock clone (not `RealTime::new()`); give both machines the session's lifetime.
+- Pin: `negotiation_floor_stays_above_every_release_that_ignores_an_offer` (`QUIC_UPGRADE_NEGOTIATES_IN` must not go to 0.2.152 or below).
 
-  Off is final for the session, also for a policy that later clears (endpoint
-  Down, Released or Disabled, session ended, policy refusing, below the version
-  floor, equal keys): no re-offer, and no charge to the peer except from a
-  session end (above). A client or a machine with no role answers an Offer in
-  Off with Disabled; a server records role_conflict and does not reply. A later
-  Promoted changes and records nothing.
+Data slice (`upgrade/slice.rs`)
+- The `bucket` hash is pinned by a test vector; do not change it. `QUIC_DATA_RAMP_START` (`upgrade/policy.rs`) is set in its own reviewed PR at publish time and left set; only an emergency stop resets it to `None`.
+- `QuicPolicy::own_caps` gives `caps::DATA` only for `prefer` and a pair in the slice.
+- `quic-data-percent` replaces the ramp on one node, only `prefer` uses it; a value that is not a whole number 0-100 reads as unset, with a WARN when QUIC is on.
+- A path carries data ONLY with both bits; the peer's bit is held in `State::Active` for that attempt. Accepting inbound data is set at build from the own bit alone (peer's first stream can overtake its bit); a data send without both bits is a debug assertion (`QuicPath::send_data`). Offer caps stay 0.
+- `RECYCLE_FOR_DATA` (7) recycle applies only to paths without the bit, to peers advertising `caps::RECYCLES`, at most once per flip; it is NOT a fault, backoff, fallback or DOWNGRADE. Set the bit only when data-capable.
+- QUIC inbound must NEVER write `last_received_nanos`/`last_inbound_nanos` (keepalive and idle timeout stay UDP-only); `quic_receipt_nanos` is written ONLY by `watch_acknowledgements` once established, and only `identity::key_holder` reads `ReceiptStamp`.
 
-  An Offer repeating or older than the highest seen gets no reply. An Offer
-  while an attempt is in progress gets NotReady; a client never tears a path
-  down because of an Offer, so offers cannot make it dial faster than its
-  attempts finish. A server that receives an Offer records role_conflict and
-  does not reply.
+Upgrade telemetry
+- `Session::count` matches every `Outcome`; `QuicUpgradeOutcome` is full at 32, so new counts need their own labelled set.
+- `quic_close_received_<label>`: `unknown_code` is ALWAYS the last slot; new codes go before it.
+- `quic_churned_fallback_*` is a separate prefix so `quic_fallback_*` sums exclude it; `FALLBACK_CHURN_WINDOW` must outlast a UDP idle timeout (`the_churn_window_outlasts_a_udp_idle_timeout`).
+- Record each data count where the path decides it, into `QuicPathStats` and `QuicDataCounters` together; tests never read the global `TRANSPORT_METRICS`. No key may share a family prefix (`no_key_is_under_another_family`).
+- Shadow = total minus carried loss is recorded in one `record_path_loss` call under one lock (bug-prevention exception).
+- The dark-path rule closes ONLY data-carrying paths with no UDP session; others only count (`a_path_without_data_is_not_closed_by_a_dark_spell`).
 
-  Caller contracts (e5a-5b): report OfferSent before stepping any reply to that
-  Offer; drop an Offer still deferred behind allow_peer once a TearDown names
-  its attempt; read backoff_seed after stepping SessionEnded (None when the machine took no seed: file nothing); end and file any older session for the peer key BEFORE stepping Promoted on the new one, and never let an older session's seed replace a newer one's (a max merge undoes a stable path's clear, so track session order); give every session the listener's clock clone (RealTime::new() starts its own epoch); give the client
-  and server machines of a session the session's lifetime, since attempt ids
-  restart per session and a client ignores an Offer at or below the highest it
-  has seen, with no reply.
-  Action::Record(Outcome) carries the outcomes for e5a-6. Local recycle closes
-  reach the machine as ConnectionLost; their counts stay in quic_close_sent_*.
-  Tests (machine/tests.rs, no simulation): every (role, state, event) against
-  a table where anything unlisted must change nothing, including failures,
-  retry_at, last_attempt and last_offer, the same for stale attempts, plus
-  backoff, jitter bounds, deadlines, each close code through the real error
-  mapping, Down as terminal, and the permit count after every step. A harness
-  (Pair) runs two machines on one clock and loses each message kind once, and
-  asserts both end up active, or both idle with no permits, within a bound for
-  that kind (30 s, or 125 s for a lost close, which waits for the idle timeout).
-  timeouts_and_windows_have_these_values pins the constants as literals, and
-  negotiation_floor_stays_above_every_release_that_ignores_an_offer stops
-  QUIC_UPGRADE_NEGOTIATES_IN going down to 0.2.152 or below.
+Upgrade driver (`quic/upgrade/driver.rs`)
+- With QUIC off there must be no task, select arm or GlobalRng draw. `recv` only `try_send`s Upgrades to the connection's task; no negotiation inside `recv`.
+- `Promoted` is stepped from `set_peer_identity` on Set/Same ONLY. Ending an older session uses its lock (never held across an await); compare and write are one step in `by_key.entry()`. Lock order: `by_key` shard, then session state; never the reverse.
+- Only an attempt that returned a Retry token takes the live slot (`Session::on_incoming`); an attempt with no slot is ignored BEFORE that check. `RETRY_TOKEN_LIFETIME` must stay above `CONNECT_TIMEOUT`; a token proves return-routability only, the key pin still applies. Any other connection closes with DOWNGRADE.
+- Ending a session removes its route/by-key entry only if its own, also on driver panic. `admit()` `Ok` does not prove the endpoint is up; `QuicPathPermits` release on drop.
 
-Data slice (#5940 e5b-3): `upgrade/slice.rs`. bucket(a, b) = first 8 bytes of
-BLAKE3("freenet-quic-data-slice-v1" || min(a, b) || max(a, b)), big-endian, mod
-100, over the two transport public keys, the peer's from the node's record. A
-pair is in the slice when its bucket is below the percentage, so 0 holds none,
-100 holds all, and slices nest. A test vector pins the function.
-  The percentage: `QUIC_DATA_PERCENT` in `upgrade/policy.rs`, one value per
-  release, 0 today; the config key `quic-data-percent` (lenient text like
-  `quic-max-paths`; anything but a whole number from 0 to 100 reads as unset, with
-  a WARN when QUIC is on) replaces it on one node. Only `prefer` uses it.
-  `QuicPolicy::own_caps` gives `caps::DATA` when the mode is `prefer` and the pair
-  is in the slice, otherwise 0, and the driver passes that in `Event::Promoted`.
-  `QUIC_DATA_RECEIVER_READY` is true: `recv` reads the path's data ("QUIC receive
-  flow" below).
-  The machine reads no key to decide it.
-  A path carries data only with both bits. `Ready` and `ReadyAck` carry the
-  sender's own bit. The peer's bit is read from the frame that activates the
-  attempt and held in `State::Active` for that attempt, so a later frame changes
-  nothing and the next attempt negotiates again. With both set the machine emits
-  `Action::EnableData` and `Outcome::DataEnabled`, which has no counter yet:
-  `QuicUpgradeOutcome` is at 32, the longest array serde and `Default` take, so a
-  new upgrade count needs a labelled set of its own.
-    own 0, peer any: refuses inbound data with NOT_ACCEPTING_DATA, may not send.
-    own 1, peer 0: accepts inbound data, may not send.
-    own 1, peer 1: accepts inbound data, may send (`QuicPath::enable_data`).
-  Accepting is set when the path is built, from the own bit alone
-  (`QuicPathLimits::SHADOW` or `DEFAULT`), because the peer's first stream can
-  overtake the frame carrying its bit. Sending is `QuicPath::send_data`, which
-  `debug_assert_carries_data` reads. The Offer's caps stay 0. A release before the
-  bit clears it on decode and sends 0, so its pairs stay in shadow.
-  No node code sends data on a path yet. Frames a peer sends to a node with its own
-  bit set reach `recv` ("QUIC receive flow" below).
+QuicSocket / config
+- `QuicSocket::receive` reads the ingress queue only and NEVER returns an error (quinn's driver stops on one). Send: with a cap `try_take` first (short -> WouldBlock, nothing charged; socket WouldBlock returns the take); other send errors are counted and reported as sent. `UdpPoller` is Ready only if the socket can send AND `poll_admit(1200)`.
+- `config.rs` pins every quinn/rustls value. Must hold: `grease_quic_bit(false)` (demux depends on it), version 1, MTU 1200, no MTU discovery/GSO/migration/NEW_TOKEN (Retry only), one ALPN per attempt (`freenet-quic/1` upgrade, `/2` native), Cubic behind `recycle::loss_gate::LossGate` (`without_loss_gate` is test-only).
+- Reset, token and CID keys come from OS entropy, NEVER GlobalRng; quinn's `rng_seed` and CID nonces stay on GlobalRng. CIDs (`quic/cid.rs`) carry a keyed BLAKE3 MAC; do not use quinn's hashed generator (spoofable).
+- `accept` never awaits the handshake (`QuicIncoming::establish`); QUIC integration tests use the `bounded` watchdog.
 
-Receipt stamp (#6028, e5b-3): `ReceiptStamp` reads the later of two values,
-`last_inbound_nanos` (UDP) and `quic_receipt_nanos`, on the connection's clock. The
-second is written only by the path's `watch_acknowledgements`, at a tick
-(ACK_WATCH_TICK, 2 s) that saw `frames_received` grow, so PINGs count, and only
-once the machine reports the path established (`PeerHeard` stays empty before
-that). Before any path has been active, as always with QUIC off, it is 0 and the stamp
-reads as the UDP value alone; after a path ends it keeps its last write and ages
-out. Only `identity::key_holder` reads the stamp: a holder heard
-from on its active path within HOLD_WINDOW (30 s) keeps its key against a newer
-claim. A holder can read as heard from up to one tick longer than it really was.
-`last_inbound_nanos` and `last_received_nanos` stay UDP-only, so the keepalive
-backoff and the idle timeout are unchanged, and a holder whose UDP is dead is still
-closed by the idle timeout at 120 s.
+QUIC loss gate (`quic/recycle/loss_gate.rs`)
+- Min RTT is NEVER forgotten (a windowed minimum makes the gate's own queue the baseline). Do NOT raise the queue threshold, add a cap or a windowed min RTT without lab cells for jitter, AQM and shallow queues (#6185, #6183): each was tried and broke one.
 
-Upgrade telemetry (#5940 e5a-6). The driver turns each machine `Outcome` into a
-counter at `Session::count`, which matches every `Outcome` variant, so a new
-outcome does not compile until it has one. All are per-period and reset with the
-snapshot except the two gauges.
-  `quic_upgrade_<label>` (`QuicUpgradeOutcome`): offered, accepted (the peer
-  accepted this node's Offer, by its Accept or, if that was lost, by its
-  connection, counted once either way), accept_sent, established (either role),
-  established_as_offerer, no_reply, timeout, handshake_failed, identity_mismatch,
-  role_conflict, allow_set_full, key_conflict, control_refused,
-  ineligible_version, declined_<reason> (the peer's Decline), declined_uncharged
-  (the same Decline when the machine spared the peer the penalty; the flag comes
-  from `on_decline`), decline_sent_<reason> (counted after the decline rate gate;
-  `upgrade_decline_suppressed` counts the held-back ones), setup_downgrade_rx and
-  setup_endpoint_down (the same causes as the fallbacks below, before the path
-  was active), session_ended_setup and session_ended_active (the UDP session
-  ended under an attempt or a path), inbox_overflow (a full inbox only),
-  attempt_unrouted (attempts that reached this node and found no session or no
-  attempt waiting; a client's retransmitted Initial can count again),
-  attempt_retried (attempts answered with a Retry; one per upgrade with no loss,
-  and every unvalidated Initial with the address as its source counts), and
-  task_panicked (a driver or pump panic, re-raised after counting).
-  `identity_mismatch` counts on both ends: a peer's close with code 2 ends this
-  node's attempt as `identity_mismatch` too.
-  Step 2 gate denominator: established_as_offerer over accepted, reported beside
-  offered and declined_uncharged. Both sides count `established`; only the
-  offerer's is the numerator. Counts are node-wide; there is no per-pair series.
-  `quic_fallback_<label>` (`QuicFallback`): idle, reset, protocol, downgrade_rx,
-  endpoint_down. Paths that had been active only; an attempt that ends in setup
-  is counted in `quic_upgrade_*`. A close this node sent for send_abort_limit or
-  peer_not_acknowledging reaches the machine as a lost connection, so it counts
-  as `reset`; its count is `quic_close_sent_*`. A key mismatch is
-  `quic_upgrade_identity_mismatch`.
-  `quic_close_received_<label>`: one per QUIC connection quinn reports as closed
-  by a peer application close, by raw code (counted in `QuicConnection::new`'s
-  watcher, because `QuicErrorKind` merges codes 1, 3, 4 and 5); a code with no
-  name is `unknown_code`. A local close is not counted.
-  `quic_path_age_at_close_<lt_1m|lt_10m|lt_1h|lt_1d|ge_1d>`: age of an active
-  path at the teardown that ends it. `quic_establish_ms_p50`/`_p90`/`_samples`:
-  from this node's Offer or Accept to active, on the session clock, first 256
-  samples per period (`_samples` counts all). Both roles are mixed: a server
-  times to its `ReadyAck`, a client to its `Ready`.
-  Gauges `quic_paths_offered_or_dialing` and `quic_paths_active` are held by a
-  `PathGauge` guard inside the attempt, so dropping the attempt leaves the gauge.
-  `quic_paths_active` is also in `resource_utilization` beside
-  `memory_rss_bytes`.
-  Not built: stream-concurrency instruments on real QUIC (`quic_open_uni_waited`,
-  permit waits, ge_8..ge_48, control_* refusals) have no source until e5b and
-  read zero in shadow; the `transport=legacy|quic` connection attribute; a
-  per-path memory estimate.
+QUIC memory (`quic/config.rs`, `quic::memory_tests`)
+- Keep initial windows small (quinn cannot take a grant back). Windows grow only on CONTIGUOUS delivery (`RangeMirror::prefix`), at most doubling, within `budget::MAX_WINDOW_BYTES` and `MAX_INBOUND_STREAM_BYTES_PER_CONNECTION` (`windows_never_exceed_the_reassembly_allowance`); room comes from others' debt, NEVER by taking credit back.
+- Every window change and connection read MUST happen in that connection's receive task; tell quinn after releasing the budget lock, or the debt mirror under-estimates. Evaluation stays a running total.
+- Bound: `memory <= data paths x (QUIC_CONNECTION_CHARGE_BYTES + floor grant) + budget`; the floor grant is fixed charge, the budget holds only growth above it. Data paths are capped by `quic_connection_cap` while `may_carry_data` (the clamp NEVER goes below min-number-of-connections, and the configured value is kept so config.toml is unchanged; the staging cap is never set below bytes staged); with data off the shadow charge derives from what a path GRANTS the peer (`a_shadow_path_is_charged_for_what_it_grants`).
+- New QUIC buffers must be summed in `quic_memory_ceiling` (`declared_caches_plus_hosting_budget_leave_room_for_the_runtime`); `INCOMING_BUFFER_TOTAL_BYTES` and `QUIC_INGRESS_QUEUE_BYTES` count whatever `transport-quic` says.
+- Staging (`ConnStaging`) is charged BEFORE the buffer grows; past the cap the stream is stopped, a second time within 30 s closes with OVER_BUDGET.
+- quinn assumptions (PANICS-class) to re-check before bumping the quinn pin: `QUIC_ACK_TAIL_BYTES` assumes quinn-proto's cap of 1000 ack-only packets (M2); loss telemetry assumes quinn-proto 0.11.19 `PathStats` semantics (sent includes ack-only, lost never taken back, lost PLPMTUD probes left out of `lost` while sent ones are in `sent`, MTU discovery off).
 
-Upgrade driver (`quic/upgrade/driver.rs`, #5940 step e5a-5b): QuicUpgrades is
-per node (endpoint, policy, routes by address, live sessions by peer key, backoff
-store), and exists only with an endpoint, a policy and a task registrar.
-QuicPathState is a PeerConnection field; with none, as with QUIC off, there is no
-task, no select arm and no GlobalRng draw. It owns one task per connection, which
-runs the machine, so nothing of a negotiation runs inside `recv`, which only
-`try_send`s a received Upgrade to it.
-  Sends: UDP Upgrade messages are tracked packets, sent by the driver through
-  UpgradeSender, which holds only what a send needs. It charges flight size and
-  tracks the packet only after the socket took it, with no await between, so a
-  send that fails or is dropped leaves nothing in flight. Control frames go through
-  send_control_bounded in a task per send, and nothing else is sent on a path.
-  Paths: QuicPath::with_budget(.., SHADOW or DEFAULT by this node's data bit, the
-  connection's inbound budget, the session's data channels), on the clock quinn runs on (PathClock: RealTime, or
-  the network's VirtualTime in simulation). The machine reads the connection's
-  time_source, the listener's clock. A data send on a path without both data bits
-  is a debug assertion. The field is declared before inbound_budget.
-  Liveness: nothing on the QUIC side, the two data arms of `recv` included, writes
-  last_received_nanos or last_inbound_nanos, so QUIC inbound does not refresh the
-  UDP session. An active
-  path writes only quic_receipt_nanos ("Receipt stamp" above).
-  With QUIC on, a UDP session differs by those Upgrade packets: they use packet
-  ids, enter the sent tracker and flight size, are retransmitted and earn
-  receipts.
-  Promotion: the machine's Promoted is stepped from set_peer_identity on Set or
-  Same only, so a dialled key alone does not start an upgrade. It first ends any
-  older session of the key, through that session's lock (never held across an
-  await): its path closes and its seed is filed. An older session arriving after
-  a newer one ends itself. The compare and the write are one step inside
-  by_key.entry(), after checking that this session has not ended, so an ended
-  session adds no entry and an ended session's entry is replaced. Lock order: a
-  by_key shard, then a session's state; nothing holding a session's state takes
-  by_key. Session numbers order sessions in BackoffSeed filing.
-  Backoff store: an LRU of SEED_STORE_ENTRIES (4096) peer keys with fixed-size
-  values; the least recently used goes first.
-  Attempts: the listener's attempt queue goes to a registered task
-  (quic_attempt_router), which holds the upgrades weakly and routes by normalized
-  address with try_send. An attempt nobody waits for is ignored and counted. The
-  machine's deadline bounds a dial or an establish: its TearDown aborts the task.
-  Address validation: only an attempt that returned a Retry token takes the live
-  attempt's slot (Session::on_incoming, establishing). An attempt without one is
-  answered with a Retry (QuicIncoming::retry), counted (attempt_retried) and given
-  up with its permit and key hold; the session's own permit keeps the address on
-  the allow-set. An attempt with no slot to take is ignored before this check, so
-  no Retry goes out for it. Each upgrade costs one more round trip on the same
-  OFFER_TIMEOUT and CONNECT_TIMEOUT, and quic_establish_ms includes it. The Retry
-  and the token-bearing Initial are QUIC-class datagrams from an allowed source on
-  both sides, the client having allowed the server's address when it dialled.
-  Clients handle a Retry inside quinn, so any release can dial a node that sends
-  one. The token is sealed with the endpoint config's token_key and bound to the
-  source address, and is good for RETRY_TOKEN_LIFETIME (15 s, above
-  CONNECT_TIMEOUT); past that quinn answers with a close and no attempt appears.
-  quinn sends a Retry with try_send, so with the socket or the egress cap short it
-  is lost like any datagram and the client's retransmitted Initial is answered
-  again. A token proves the sender reads datagrams sent to that address; a sender
-  that does can still take the slot, and fails the key pin.
-  A connection for anything but the live attempt is closed with DOWNGRADE.
-  Cleanup: ending a session removes its route and its by-key entry, each only if
-  it is that session's, and drops its attempt. It runs at connection drop and if
-  the driver panics. e5a-6 reads the machine's Outcome where Action::Record lands.
+Simulation (`SimNetwork`)
+- Harness writes `prefer` at a 100% data share and pins native connect / native gateway join at 0%, unless `with_transport_quic` / `with_node_transport_quic` (`"off"` is the legacy-UDP opt-out), `with_release_quic_data_share` (the release's own share) or `with_native_connect` set otherwise. The endpoint runs on VirtualTime only in simulation (`the_transport_endpoint_runs_on_virtual_time_only_in_simulation`); the bind-time draw uses `GlobalRng::with_side_stream`; every runner must move VirtualTime (`run_turmoil_on_virtual_time`) or no QUIC timer fires.
 
-Upgrade policy (`quic/upgrade/policy.rs`):
-`QuicPolicy::from_config(QuicPolicyConfig::new(network_api, breaker), availability)`
-takes the config, the breaker's decision (`breaker::gate` returns it beside the settings, as
-`Gated`) and the endpoint's availability. `disabled_by()` names the first
-rule that stops upgrades: `Mode` (off), `Breaker`, `NoPaths`
-(`quic-max-paths` = 0) or `Endpoint(availability)` (not `Up`); `allowed()` is
-true when none does. `admit()` returns a `QuicPathPermit` or
-`PathRefusal::{Disabled(cause), Busy}`; `Ok` does not prove the endpoint is
-still up. `QuicPathPermits` holds at most `quic-max-paths` paths, released on
-drop.
-
-`quic-max-paths` is stored as text (`lenient_count`), like `transport-quic`,
-so any value loads: an integer or string is kept as written, a bool or float
-as its text, and an array, table or datetime as a placeholder. A value that is
-not a whole number is ignored with a WARN at startup (only when
-`transport-quic` is not off) and reads as the default, so a typo or a later
-release's value cannot stop the node. On the command line a negative value
-needs `=` (`--quic-max-paths=-1`): with a space clap reads `-1` as a flag and
-refuses the command line, as for every numeric option.
-The default is `max-number-of-connections`, and a larger value is lowered to
-it, because the flow-control windows are sized for that many connections.
-At the default the limit rarely binds (a permit is held from the offer, so a
-path still closing can briefly hold a slot). A rollback to a release before
-the key drops it: the older binary rewrites `config.toml` without it. It is
-kebab-case from the start, so it has no `CONFIG_KEY_SPELLINGS` entry.
-
-An unknown `transport-quic` value is off with a warning, never an error: a
-crash-loop rollback
-reinstalls an older binary, which must start with a value a later release
-wrote, and keeps it in config.toml.
-
-```
-QuicSocket (quic/socket.rs) is quinn's AsyncUdpSocket:
-  → receive: reads the ingress queue only, one datagram per call, NEVER an
-    error (quinn's endpoint driver stops on one); an IPv4 source is given
-    as ::ffff:a.b.c.d on an IPv6 socket, the form quinn connects to there
-  → send: one datagram per transmit (max_transmit_segments 1, no GSO);
-    with a cap, try_take(len) first: short → WouldBlock, nothing charged;
-    socket WouldBlock → the take is returned; any other send error is
-    counted and reported as sent (quinn's connection driver stops on one)
-  → UdpPoller: Ready when the socket can send AND poll_admit(1200) is
-    Ready; its AdmissionWaiter sits in a Mutex only so the poller is Sync
-QuicRuntime (quic/runtime.rs): now/new_timer on the TimeSource, spawn on
-  GlobalExecutor. A timer reset to a later deadline keeps its armed sleep
-  (VirtualSleep has no Drop deregistration) and re-arms when it fires.
-config.rs sets every quinn and rustls value; tests pin each one quinn
-exposes (its module doc lists the few it does not):
-  grease_quic_bit(false) (the demux rule depends on it), versions [1],
-  max_udp_payload / initial and min MTU 1200, no MTU discovery, no GSO,
-  keepalive 15 s (None when the TimeSource disables keepalive), idle = the
-  TimeSource's connection idle timeout, Cubic, 64 uni / 0 bidi streams,
-  stream / receive / send window = clamp(5% of memory / (2 x
-  max-number-of-connections), 128 KiB, 2 MiB), no unreliable datagrams, no
-  spin bit, migration off, max_incoming 64, incoming buffers 64 KiB / 1 MiB,
-  no NEW_TOKEN tokens (Retry only), rustls ring, TLS 1.3, fixed ALPN, no SNI, no
-  resumption, no early data. Keys and seeds (reset key, token key, CID key,
-  quinn's rng_seed, initial destination CIDs): keys from the OS, seeds and
-  CIDs from GlobalRng (see below).
-Connection IDs (quic/cid.rs) carry a keyed BLAKE3 MAC, so quinn drops a
-  short-header packet with a forged ID silently; quinn's own hashed
-  generator can be spoofed and would answer it with a stateless reset.
-```
-
-QUIC memory: the flow-control windows (connection receive, stream receive,
-send; all one value from `connection_window_bytes`) are clamped and capped
-at `MAX_INBOUND_STREAM_BYTES_PER_CONNECTION`; the stream window never
-exceeds the connection window. The cap does not bind today (2 MiB clamp);
-`windows_never_exceed_the_reassembly_allowance` only guards future constant
-changes. The windows are the same class of per-connection exception as
-inbound stream reassembly and are in `NOT_SUMMED` in
-`declared_cache_ceiling`, but they are NOT covered by it: they are in
-addition to reassembly, the send window is outbound, and quinn holds
-received data and per-connection state the windows do not limit.
-`quic/config.rs` pins MEASUREMENTS of named terms under stated conditions
-(`quic::memory_tests`, jemalloc-rounded on linux-gnu), not a ceiling on what
-a connection can hold: `QUIC_CONNECTION_FIXED_BYTES` (64 KiB, an idle
-connection with its path), `QUIC_ASSEMBLER_HOLD_PER_STREAM_BYTES` (44 KiB per
-uni stream) and `QUIC_ASSEMBLER_HOLD_WINDOW_MULTIPLE` (5 x W) for received
-data in datagrams padded to 1200 B, frames of 50 to 470 B above a single
-gap at offset 0 of each stream (quinn keeps a whole datagram per STREAM
-frame until its assembler compacts), and `QUIC_ACK_TAIL_BYTES` (240 KiB, the
-acknowledgement-only packets tracked after the last ack-eliciting send, up
-to quinn-proto's cap of 1000; M2 must re-check this term against
-quinn-proto's behaviour). Not measured: datagram sizes other than 1200 B,
-quinn's endpoint-to-connection datagram queue, send-side packet records and
-the buffers behind sent data, allocators other than jemalloc, CRYPTO-frame
-reassembly (quinn-proto's second assembler, `crypto_buffer_size` 16 KiB), and arrival
-orders other than a single gap at offset 0. Some quinn terms depend on
-traffic rate and time rather than configuration, as the UDP transport's
-dedup window and sent-packet tracker do, so the per-path ceiling (memory
-gate M2, #5940) cannot be the sum of these measurements alone. This
-memory is NOT accounted in the node aggregate and must be before QUIC is on
-by default (rollout gate). The fixed
-node-wide endpoint buffers are summed whatever `transport-quic` says:
-`INCOMING_BUFFER_TOTAL_BYTES` (quinn's pending attempts) and
-`QUIC_INGRESS_QUEUE_BYTES`.
-
-The cap's `poll_admit` and `give_back` publish through Release/Acquire
-atomics, not SeqCst, so a give-back racing a waiter's registration can miss
-its wake (the store-buffer pattern); the waiter's own timer bounds the delay
-to its deficit plus its stagger (one datagram's refill per waiter ahead of
-it). Known and accepted.
-
-The dual-stack test skips (printing SKIPPED) on a host without dual-stack
-IPv6; set REQUIRE_DUAL_STACK=1 to make that a failure. Nothing sets it in
-CI, so CI does not check that the test ran.
-
-Key material (stateless-reset key, token key, CID MAC key) comes from the OS
-entropy pool, never GlobalRng; quinn's rng_seed and the CID nonces stay on
-GlobalRng. With `shadow` or `prefer`, a failed endpoint build logs a WARN and the node
-runs with QUIC off. `accept` returns the attempt without awaiting its
-handshake (QuicIncoming::establish), so one stalled handshake does not hold
-back the next. QUIC integration tests run under a watchdog thread
-(`bounded`), so a quinn driver that spins fails the test instead of hanging
-`cargo test`.
-
-In tests, two endpoints on SimulationSocket with one VirtualTime and a
-seeded GlobalRng repeat the same event trace; the bytes differ, because
-rustls's key exchange and the XEdDSA nonce use the OS RNG.
-
-In SimNetwork: `with_transport_quic` / `with_node_transport_quic` set the
-config value per node (off by default; an unknown value panics), and the
-endpoint runs on the network's VirtualTime (`get_socket_virtual_time`;
-RealTime in production, pinned by
-`the_transport_endpoint_runs_on_virtual_time_only_in_simulation`). Its
-bind-time GlobalRng draw (quinn's rng_seed) runs on
-`GlobalRng::with_side_stream`, so an endpoint that is bound and idle does not
-shift the run's main random stream. That is all the determinism tests cover:
-once connections open, quinn's connection-ID draws
-(`initial_dst_cid_provider`, the CID generator) take from the main stream
-inside quinn's tasks. With endpoints idle, the one difference from QUIC off
-is scheduling (one endpoint driver task per node), which changes some
-connection choices, so a QUIC-on run is compared with QUIC off by the peers
-that join, not by the exact edge set. `probe_quic_endpoints_at` sends each
-node a stranger's QUIC datagram during a direct-runner run, so a test can
-check every endpoint was live (`not_allowed`) rather than failed to bind.
-`SimNetwork::quic_upgrade_trace` returns a handle (`quic/upgrade/sim_trace.rs`,
-tests only) with what each node's upgrades did, readable after the run. It also
-injects: `send_shorts_on_paths` (the node sends each message that fits a packet as
-a Short on the connection's path, when that path may carry data, with no fallback
-to UDP; nothing else sends data on a path yet), `send_initial_on_each_attempt` (the node receives an Initial with the
-peer's address as its source each time it allows that address, and records
-`injected an Initial`), `make_record_wrong` (the key compared after the
-handshake disagrees, so the path closes with IDENTITY_MISMATCH),
-`fail_endpoint_at` (the endpoint
-driver dies) and `run_as_release` (a peer reporting the crate's version reads
-as a given release, since this tree reports a version below the negotiation
-floor until the release bump). The first offer is 2-10 s after promotion, so give a run tens of
-virtual seconds.
-Other knobs: `with_node_advertised_version` (the version a node advertises
-in its intro and AckConnectionV2, to emulate an older peer of the same
-major.minor; compatibility checks keep the real version),
-`with_quic_idle_timeout`, and `drop_quic_datagrams_between` (drops
-QUIC-class datagrams, by the demux classifier, for one pair from a virtual
-time; `simulation::QuicDatagramDrop`, kept across `with_fault_injection`).
-`quic/test_tls.rs` holds only a plain Ed25519 identity for tests where a
-peer presents a key that is not its transport key.
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC endpoint (`transport/quic.rs`, #5940 step c2)
 
 #### QUIC rollout (#5940)
 
-There are no opt-in stages; releases do the rollout. QUIC stays off on Windows
-throughout, until #6031. Every step watches: peers disappearing per version
-against the previous rollout (a node that dies before reporting is absent from
-every rate), endpoint-down, panics and breaker trips, RSS against
-`quic_paths_active`, CPU and egress, and NAT success, connections and transfers.
+- No opt-in stages; releases do the rollout. Every step watches peer disappearance per version, endpoint-down, panics, breaker trips, RSS vs `quic_paths_active`, CPU/egress, NAT success.
+- Windows is shadow by default (breaker confirmed on a real machine, #6031). The release watch reads Windows separately (`quic_adapter_panicked`, `quic_breaker_trips`, `quic_breaker_start`); read any Windows QUIC panic before the next release.
+- Step 0: first negotiating release ships QUIC off; nodes answer offers `Decline{disabled}`. Step 1: nova gateways and framework in shadow 24-48 h; rollback = key off and restart.
+- Step 2: shadow default (`QuicMode::default_mode`) per platform only once that platform has a breaker. Gate: >= 95% upgrade success (`established_as_offerer` / accepted), < 1 fallback per path-day EXCLUDING `endpoint_down` and `session_ended_rx`, each class net of `quic_churned_fallback_*`, read only over windows much longer than 150 s; memory within measured terms; an abort spike stops the step.
+- Data slice (step 3, e5b): data on a slice of pairs chosen by a hash of their two keys (both sides agree with no extra message). The ramp runs within ONE release over 24 h from its start: 5% for 6 h, 25% at 12 h, 100% at 24 h. Pairs outside the slice are the control. QUIC memory is bounded by the buffer budget and summed in the node aggregate at the QUIC connection cap, to which the connection limit is lowered while the node may carry data. Started by 0.2.158 (#6224), with the release watch and the emergency-stop branch beside it. Keep the stream limits only while permit waits plus `quic_open_uni_waited` stay below 0.5% of sends and ge_48 below 0.2% of path-windows; re-derive those bars from real data, never loosen them.
+- Going to 100% is default-on only if, per slice vs control: fewer RTO transfers, timeout disconnects no worse, p90 queueing (transfers >= 1 MiB) <= 262 ms, CPU/byte <= 1.5x, egress <= cap + 5%, memory <= UDP, zero QUIC panics/endpoint-downs, and the kill switch rehearsed once.
+- Rollback at any step is a release through the 0-4 h auto-update stagger (data ramp: no ramp, 0.2.156 defaults; QUIC at fault: default-off). Per-path UDP fallback and the breaker work without a release.
 
-- Step 0: the first negotiating release ships with QUIC off. Its nodes answer
-  offers (`Decline{disabled}` with the key off); `upgrade_control_received`
-  stays near 0 and UDP metrics do not change.
-- Step 1: nova gateways and framework in shadow for 24-48 h. The 24 h gateway
-  A/B runs only if something looks odd. Rollback: set the key to off and restart.
-- Step 2: shadow on by default, not on Windows. Gate: at least 95% upgrade
-  success by `established_as_offerer / accepted`; fewer than 1 fallback per
-  path-day excluding endpoint and restart causes; memory within the measured
-  terms (about 0.3 to 0.5 MiB per idle path). An abort spike stops the step.
-  Shadow carries no data, so it does not measure `MAX_UNI_STREAMS`.
-- Step 3 (e5b): data on a slice of pairs chosen by a hash of their two keys, so
-  both sides agree with no extra message: about 5%, then 25%, then 100%, one
-  release each. Pairs outside the slice are the control. Needs identity PR3, the
-  quinn pin decision and #6027. Keep the stream limits if permit waits plus
-  `quic_open_uni_waited` stay below 0.5% of sends and ge_48 below 0.2% of
-  path-windows.
-- Going to 100% is default-on. Per slice against its control: fewer transfers
-  that hit an RTO; p90 queueing at 1 MiB or more no worse than 262 ms; timeout
-  disconnects no worse; CPU per byte at most 1.5x; OS egress at most cap + 5%;
-  memory no worse than UDP; zero panics or endpoint-downs attributable to QUIC;
-  over the slice's release; and the kill switch rehearsed once (a default-off
-  release through the stagger). The stream-limit bars are re-derived from real
-  data, not loosened.
-- Rollback at any step is a default-off release through auto-update's 0-4 h
-  stagger. Per-path fallback to UDP and the breaker work without a release. A
-  node in a broken state may not self-update.
-
-Simulation scenarios (`tests/simulation_integration.rs`, `test_quic_*`): two
-nodes established with traffic on UDP; data bits on each side, where only both
-enable data and nothing is sent; data at a test percentage with messages sent on
-the path, which come out of `recv` and decode as real messages (Shorts only; a Stream
-end to end is for e5b-5/6); QUIC-off peers decline `Disabled`; peers
-below the version floor are never offered; blackholed and idle paths fall back
-and are re-offered; a wrong key closes with IDENTITY_MISMATCH; endpoint-down
-closes every path; an Initial the peer did not send is retried and the real dial
-establishes; a replaced or restarted session closes its path and keeps the
-backoff; a mixed shadow / off / below-floor network forms paths only between
-shadow nodes; `quic-max-paths` = 1 declines `Busy` without a charge.
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC rollout (#5940)
 
 #### QUIC identity (`transport/quic/identity.rs`, #5940 step c3)
 
-```
-A node authenticates in the TLS 1.3 handshake with a raw public key
-(RFC 7250) made from its EXISTING X25519 transport key. No new key, no file,
-no extra message, no exporter proof.
-  → Signing: XEdDSA (Signal's spec, the `xeddsa` crate) with the X25519
-    secret, as Ed25519 (scheme 0x0807). Nonce randomness from the OS
-    (SysRng), NEVER GlobalRng (code-style.md OsRng exception). Debug of the
-    signing key, signer and identity shows the public key only.
-  → Presented key: the Edwards form of the X25519 public key with SIGN BIT 0,
-    in an Ed25519 SubjectPublicKeyInfo. Sign bit 0 is XEdDSA's convention:
-    the signer negates its scalar when its natural Edwards key has sign 1.
-    PeerKey::of refuses (UnusableKey) any key no node can hold: a
-    non-canonical encoding (bit 255 set or u >= p), a small-order Edwards
-    point (forgeable without a secret, since Ed25519 verification does not
-    check the key's order), a point with a torsion component (would let one
-    secret authenticate as up to 8 keys), and u = -1 (no Edwards form).
-  → Verification is PINNED to the key the caller expects: the presented
-    SPKI must equal the expected key's exactly (public bytes; ct_eq only
-    for uniformity; no chain), the scheme must be Ed25519, and the
-    signature is checked with ring against the EXPECTED key. Anything else fails the handshake.
-  → Client: connect(addr, &expected_server_key) builds TLS pinned to it.
-  → Server: allow_peer(addr, &expected_client_key) puts the address on the
-    allow-set AND records the key (QuicPeerPermit; a second key for an
-    address already held is KeyConflict). accept() looks the key up by the
-    attempt's (normalized) address and accepts with a per-attempt server
-    config whose TLS is pinned to it (Incoming::accept_with); an attempt
-    with no recorded key is ignored. The endpoint's own server config
-    (needed so quinn passes Initials to accept) refuses every client.
-  → When the SERVER refuses the client, the client may see connect()
-    succeed: TLS 1.3 lets it finish before the server's verdict, and the
-    server's CONNECTION_CLOSE ends the connection at once. The server never
-    gets a connection from an unexpected key.
-  → The expected key comes from the node's own record, never from an
-    upgrade message. A connection's transport (PeerConnection) holds its
-    peer's key: the key it dialled, for an outbound connection, and, only
-    when the transport has a QUIC endpoint (TransportHandle::quic_endpoint),
-    the key the node promoted the connection into the ring under. The
-    bridge sends that as ConnEvent::SetPeerIdentity when the ring takes the
-    connection (P2pConnManager::tell_transport_peer_identity: after
-    handle_successful_connection adds it, and when
-    promote_existing_connection returns Promoted, once the connection is
-    bound), with the key the node bound to it (identity::bind). With QUIC
-    off nothing is sent. Counters (conn_identity_*): transport_key_sent
-    (handed to the connection's task), transport_key_undelivered (not handed
-    over within the 1 s fallback; not re-sent), transport_key_set / _same
-    (the transport took it), and promotion_key_mismatch (promoted under a key
-    that is not the bound one; nothing sent) and transport_key_refused (the
-    transport holds another key and keeps it), which must stay at 0 (the
-    simulation tripwire and test_quic_prefer_forms_a_mesh_of_the_same_peers_as_quic_off
-    assert it).
-    A ring member's transport can still hold no key: a key not handed
-    over within the fallback is not re-sent, and a promotion that finds
-    the address already in the ring (AlreadyInRing) sends none. The
-    upgrade (e5a-5b) must treat a transport with no key as not eligible,
-    never as "any key". An inbound transport's key is the key the node
-    bound from the peer's claim, not one the transport authenticated; the
-    QUIC handshake is what checks it.
-Tests: conversion vs curve25519-dalek 5 (random keys, bit 255 set, u = -1),
-signer key == verifier key over many keypairs with both natural sign bits,
-signatures verified by ed25519-dalek and refused with any bit flipped,
-nonce differs under one GlobalRng seed, handshakes in both directions, and
-refusal of a wrong server key, a wrong client key, a plain Ed25519 key on
-either side, and a man in the middle with its own key on either leg.
-```
+- Identity is a raw public key (RFC 7250) from the node's EXISTING X25519 transport key: no new key, file, message or exporter proof.
+- Signing is XEdDSA as Ed25519; nonce randomness from the OS (SysRng), NEVER GlobalRng (code-style.md OsRng exception). Debug output shows the public key only.
+- Presented key is the Edwards form with SIGN BIT 0 (XEdDSA convention). `PeerKey::of` refuses (UnusableKey) non-canonical, small-order, torsion and u = -1 keys (forgeable, or one secret as many keys).
+- Verification is PINNED to the expected key: SPKI must equal it exactly, no chain, scheme Ed25519, signature checked against the EXPECTED key; anything else fails the handshake.
+- `allow_peer` records key AND kind (QuicPeerPermit); a second key per address or the same key for the other kind is KeyConflict. `accept()` ignores an attempt with no recorded key.
+- The endpoint's own server config (needed so quinn passes Initials to accept) refuses EVERY client.
+- The expected key comes from the node's own record, NEVER from an upgrade message. A transport holds the key it dialled (outbound) or, only with a QUIC endpoint, the key sent by `ConnEvent::SetPeerIdentity` at ring promotion.
+- `conn_identity_promotion_key_mismatch` and `transport_key_refused` MUST stay 0 (`test_quic_prefer_forms_a_mesh_of_the_same_peers_as_quic_off`).
+- The upgrade (e5a-5b) MUST treat a transport with no key as not eligible, never "any key"; an inbound transport's key is the peer's claim, checked only by the QUIC handshake.
+- `ProvenClientKey` (gateway native join, A7b): accept only exact Ed25519 SPKI, sign bit 0, a key `PeerKey::of` accepts. Read `proven_client_key` only on a fully established connection, NEVER from `into_0rtt()`. `server_tls_proven` offers `freenet-quic/2` only.
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC identity (`transport/quic/identity.rs`, #5940 step c3)
+
+#### QUIC-native setup (`quic/native/`, #5940 QUIC-native connect, A4)
+
+- `setup::connect_native`/`accept_native`/`join_native` are `pub(in crate::transport)`, called only by `QuicUpgrades::setup_native`; the endpoint's native side stays `pub(in crate::transport::quic::native)`. Since the floor release the connect op asks for a setup for every ready pair (`QUIC_NATIVE_PERCENT` 100; 25 in A+ step 1), gated on `NATIVE_DIAL_READY` (true), and every join to a gateway marked native tries native first (`GATEWAY_NATIVE_JOIN_PERCENT` 100). There is no runtime kill switch: the acceptor decides on `min(offered, own)`, so a reversal reaches a pair only once either side has updated.
+- ALPN: native-allowed addresses get `freenet-quic/2` only, others `/1`; one kind per address. Attempts from a native-allowed address go only to `native::waiters`, never an upgrade session; the only registration is in `accept_native`.
+- Hello layout (`native/hello.rs`) is frozen. Malformed closes HELLO_REFUSED; incompatible version closes VERSION_INCOMPATIBLE with this node's 8 version bytes; rules are `connection_handler::native_version`.
+- Every punch/Initial is charged to `PunchBudget` BEFORE it is sent; a destination slot is replaced only once refilled, so forgetting never refunds early.
+- Proven peers (`PunchBudget`): only a completed native setup or a successful gateway hand-off proves a peer, never a UDP connection (source-scrape pin `only_native_completions_prove_a_peer`). A proof is keyed on (IPv4 or IPv6 /64, peer key), not the port. Proven setups draw on per-peer, per-address and node allowances, falling back to the shared budgets when spent (never worse than unproven). Joined proofs are a separate bounded partition. Forgetting or migrating a proof MUST NOT refill an allowance. Figures are provisional.
+- Fairness between requesters steering setups is NOT decided (A5): it MUST be fair before UDP is removed. The proven-peer allowance changes who is starved, not whether.
+- `QuicPathLimits::NATIVE` (udp_fallback off, data on): a send that would go to UDP is Dropped (after the `NoCredit` retries, below); a quiet timeout NEVER makes a native path suspect; a peer refusing data (NOT_ACCEPTING_DATA) closes it (`stop_sending_data`).
+- `breaker::UDP_FALLBACK` (D-3, dark, true today) is read by every path through `QuicPathLimits::effective_udp_fallback` (one reader; a source-scan pin in `breaker.rs` fails on any other). With it false an upgraded path gives up what it cannot carry, never turns suspect, a route whose path ended drops its queue, and a short the queue cannot take (full or closed) is dropped and counted instead of overflowing to UDP. This is the PATH-level fallback only: a connection with no route still sends on its UDP session, which D-8 deletes, so a sim or soak with the constant false is a partial check and cannot show what a no-UDP network costs.
+- `queue_native_short` returns `SendQueueFull` (Transient, connection survives, no ShortOverflowUdp, counted `quic_data_event_native_short_queue_full`, not Dropped) on a full queue. A native connection counts in `GlobalBandwidthManager`; its drop closes NODE_DROPPED_PEER.
+- A Short is counted dropped ONLY by `QuicPathStats::record_short_dropped(cause)` (`quic_short_dropped_<cause>` sums to `quic_data_send_short_dropped`); `record_send` asserts a dropped Short never takes the uncaused path, and `only_record_short_dropped_counts_a_dropped_short` pins the call sites. Choose the cause where the drop is decided; never derive it by subtraction.
+- Native connect gates on this node's OWN endpoint availability (per-node `QuicAvailabilityWatch`, not the process-wide metric), on the configured `transport-quic` mode being `prefer` (a shadow or off node is never ready in any role, gateway joins included). The joiner's offer reads `readiness()`; the relay's decision reads `acceptor_readiness()` (the same, except that a simulation node with its joiner role off still decides). Dial: higher key serves; setups capped by `NATIVE_SETUPS_MAX`; setup errors counted by an EXHAUSTIVE match (`connect_native_setup_<label>`).
+- Every accept site MUST pass the response's decision to `dispatch_expect_connection_from` (source-scrape pin).
+- A failed native setup NEVER costs the join until UDP is removed (`test_quic_native_failed_setups_fall_back_to_udp`). Both sides fall back `NATIVE_FALLBACK_AFTER` after their OWN reference, never earlier, so hole punches overlap.
+- The client makes OVERLAPPING ATTEMPTS: a second dial `OVERLAP_BEFORE_END` before the window ends, neither cancelled; an attempt = dial + Hello, so a client-only success does not end the race. A first attempt that ERRORS before the overlap point ends the setup with that error and starts no second.
+- The joiner dials native only while `NATIVE_MIN_WINDOW_LEFT` of the ACCEPTOR's window remains, else UDP. A UDP dial beside a pending native dial runs BESIDE it (`udp_beside_native`), never merged. Never answer Ok without a kept connection.
+- SURVIVOR RULE (design note 10.2 item 18): with a native and a UDP connection to one peer key, keep the native one while it is LIVE (`identity::HOLD_WINDOW`), whichever came first; native wins only after carrying a frame (#6294, `NativeFirstFrame`, held via `hold_native`, `HELD_NATIVE_WINDOW`).
+- `promote_held_native` replaces only the transport and keeps identity, ring membership, ReadyState and health; `record_success` runs before any keep/swap/drop.
+- A native failure marks no failed address and records no peer backoff (a UDP backoff would refuse the native dial's own fallback); for an already-connected address it records nothing. A UDP dial that fails beside a pending native dial must not back off or mark anything; once the native dial ended without a connection it takes the ordinary failure path.
+- A RESCUE is a native setup that failed on the path (`timed_out`, `handshake_failed`, `hello_lost`: `says_native_failed_on_path`; a refusal by the node's own limits or a Hello the peer answered says nothing about the path) and then UDP to the same peer connected. It is only COUNTED (`connect_native_rescued_by_udp_{joiner,acceptor}`, `connect_native_fallback_connected_*`); nothing acts on it. Native-connect demotion (a per-role strike streak that turned a node's offer or decisions off for 6 h) was removed: a node with repeated native failures keeps offering its percent and keeps deciding Native, and each failed setup costs only its UDP fallback. Do NOT re-add per-node state that lowers the offer or the decision on failures: at 100% it demoted ~6% of acceptors for hours, and after phase D a demoted acceptor could not fall back to UDP. `connect_native_demotions` and `connect_native_acceptor_demotions` stay in the snapshot JSON as always 0 (the JSON is additive; older nodes still report them). Pinned by `no_native_demotion_state_remains_in_the_crate`. Known residuals of the rescue counters, each an unearned rescue: a joiner whose plan for the acceptor was UDP at fallback time (`UdpAt`), and a joiner whose own native setup was refused locally (the acceptor's setup times out and its UDP fallback connects).
+- Setup admission: before deciding Native the acceptor admits the setup (`NativeConnectState::admit_acceptor_setup`), by joiner ADDRESS: at most `acceptor_pending_setups_max(max_connections)` addresses pending (half the native setup slots, so the node's own joiner dials keep the rest; another CONNECT to a pending address shares its entry), at most `ACCEPTOR_PENDING_SETUPS_PER_SOURCE` (4) per source (an IPv4 address or an IPv6 /64), and only with a known address. A refusal decides Udp AT ONCE (`connect_native_admission_refused`), so a joiner never waits out the native fallback because the acceptor had no room; a control pair dropped for lack of room is counted (`connect_native_admission_control_dropped`). The `SetupTicket` rides the `AcceptOutcome` into `dispatch_expect_connection_from` and drops at the acceptor's native dial deadline (`NATIVE_CONNECT_WITHIN`), NOT at the dial's answer; an accept never dispatched, or a failed dispatch, drops it. The per-source cap bounds honest crowding, not forged addresses: the node cap is what holds. The cap bounds distinct pending addresses, not decisions, and the node's own native dials as joiner take setup slots uncapped. After phase D a refusal cannot "decide UDP" and will need another answer (a Rejected).
+- A native dial does not drop an existing connection to that peer; success binds `IdentitySource::Proven`.
+- Determinism: `bounded_send` and the native setup selects are `biased`, NOT `deterministic_select!` (it shifts GlobalRng for later tests; `test_quic_native_connect_is_deterministic`).
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC-native setup (`quic/native/`, #5940 QUIC-native connect, A4)
 
 #### QUIC framing and path (`quic/framing.rs`, `quic/path.rs`, #5940 step e3)
 
-The upgrade driver builds a `QuicPath` and sends only control frames on it; data
-sends are for e5b.
+The upgrade driver builds a `QuicPath` and sends control frames on it. Data goes on it by "QUIC send route" below.
 
-```
-One message per QUIC uni stream: an 18-byte header, then metadata, then
-payload, then the stream's end.
-  version u8 (1) | kind u8 (0 Short, 1 Stream, 2 Control) |
-  stream_id u32 BE | total_len u64 BE (payload) | metadata_len u32 BE
-FrameHeader::decode refuses, never panics: unknown version or kind;
-  total_len 0 or > MAX_STREAM_TOTAL_BYTES (check_declared_stream_length)
-  for Short and Stream; Control 0 or > MAX_CONTROL_BYTES (4 KiB);
-  metadata_len > MAX_METADATA_BYTES (1120, what UDP embeds in fragment
-  #1, the shared embeds_metadata predicate; the sender leaves larger
-  metadata out of the frame, and the caller sends the announcing message
-  separately as a short message, as on UDP; empty metadata arrives as
-  None, deliberately); metadata or a nonzero
-  stream_id on Short or Control; a Stream id that is not caller-named;
-  fewer than 18 bytes. The sender builds headers through the same
-  checks. A new kind or field needs a new version, sent only to a peer
-  that said it reads it.
-Sending (QuicPath::send_short_bounded / send_stream_bounded /
-  send_stream_chunks_bounded / send_control_bounded; the forms without a
-  deadline are #[cfg(test)]): returns when the peer's QUIC stack acked every byte, or
-  Stopped(code). A message that fits in the flow window can be acked
-  before the receiver reads its header, so a refusal may read as success
-  at the sender, as on UDP, and so may one dropped for a full channel:
-  sent is NOT delivered. send_stream_chunks_bounded resets the stream if the
-  source fails or delivers a different length, and takes nothing before the
-  source's first chunk (no permit, no stream; a source that ends or fails first
-  opens no stream). quinn's MAX_UNI_STREAMS (64)
-  uni streams are the back-pressure (open_uni waits; quinn returns
-  credit only after more than an eighth of the limit is freed).
-  Slot reservation: send_stream_bounded / send_stream_chunks_bounded, and
-  send_short_bounded for a message past one packet (fits_one_packet), each
-  take one of the path's STREAMED_SEND_LIMIT semaphore permits before
-  open_uni. The stream holds it until it is acknowledged, stopped or reset,
-  also past a deadline that reported MaybeDelivered: Outgoing's drop hands
-  the wait to a small task (at most 48 per path, each ending with the
-  connection). A streamed send past the limit waits for a permit without
-  opening a stream, and that wait races connection.closed(), because the
-  semaphore never closes. One-packet shorts and control sends take no
-  permit. The limit divides as STREAMED_SEND_LIMIT 48 + UNANNOUNCED_CREDIT_SLACK 8 +
-  RESERVED_UNI_STREAMS 8 = MAX_UNI_STREAMS 64 (quinn leaves up to
-  MAX_UNI_STREAMS / 8 freed slots with no MAX_STREAMS frame written). The
-  reserve holds on a steady path: every streamed send still holds its permit
-  or its stream was freed at the receiver, no MAX_STREAMS frame is lost,
-  queued or in flight, and short and
-  control messages hold no more than the reserve (pinned by
-  a_short_still_sends_while_streamed_messages_are_blocked).
-  e5b constraints (none arises in shadow, which sends only control frames):
-  → A permit can return before the slot does: on a reset or a stop from the
-    peer (about one round trip), and on an ack, which is about receipt and can
-    come before the receiver has read the stream to its end. That is short
-    while the consumer keeps up. With a full channel the readers wait for room,
-    up to the age limit, each holding a slot, so a slow consumer can use up the
-    reserve: one-packet messages then fail to open and go another way. Accepted;
-    quic_open_uni_waited measures it.
-  → Credit the sender does not know about can exceed 8 while a MAX_STREAMS
-    frame is lost, queued or in flight: quinn counts credit as announced
-    when it writes the frame (sent_max_remote), so 9 freed slots on their way
-    plus 8 freed since are 17 the sender cannot use, with nothing lost.
-  → One-packet shorts are uncapped, so many at once can use up the reserve.
-    Each holds a slot for about one round trip, and SendDeadlines::short
-    gives one second to open.
-  → A slot is not send capacity: a control frame with a slot still waits on
-    the connection's shared flow control and send window (quinn-proto
-    write_limit).
-  → The division uses this node's MAX_UNI_STREAMS, not the limit the peer
-    advertised: a change to the limit needs a plan for peers still
-    advertising the old one.
-  → Each bounded send arms TimeSource::sleep_cancelable, which VirtualTime
-    removes (wakeup and waker) when the future is dropped; plain sleep
-    keeps its wakeup until the deadline (VirtualSleep has no drop
-    deregistration, and advance_to_next_wakeup relies on that). The trait
-    default is sleep; PathClock forwards it.
-  → Failed(TimedOut) is a reset and counts toward SEND_ABORT_LIMIT, so
-    repeated timeouts close the path. NotOpened opened nothing, so it does not
-    count.
-  → A NOT_ACCEPTING_DATA stop means the sender's gating is wrong: log it and
-    send the message on UDP, do not retry on this path. A sender cannot rely
-    on seeing it (see the stop code).
-  Sends have no deadline of their own: open_uni, a flow-blocked write
-  and the final wait for acks can wait as long as the connection lives
-  against a peer that does not cooperate. Every node send MUST go through
-  a QuicPath::send_*_bounded method (short, control, stream, stream_chunks;
-  path/bounded.rs), under SendDeadlines: open (from the start of the send to
-  the stream being open, permit included), gap (between two writes or chunks
-  while the stream is open, and not during the ack wait, which includes a send
-  window of backlog) and total. SendDeadlines::short(len) is 1 s and 5 s, or
-  a stream's for a message past one packet; ::stream(len) is 2 s, 5 s
-  (STREAM_INACTIVITY_TIMEOUT) and inbound_stream_age_limit(len); a plain
-  Duration is one deadline for all of it. A send from a source waits for the
-  first chunk for the gap, counted in total, and open runs from when it arrives.
-  One timer per send, re-armed when it fires, as BodyReader. Messages are
-  written in pieces of at most FRAGMENT_PAYLOAD_SIZE, each returning when quinn
-  has buffered it, and each is a step of the gap and, for a stream, one
-  StreamProgressObserver tick, so a slow upload does not read as stalled. A
-  message that fits the send
-  window is buffered at once, so its gap never applies and only total ends its
-  wait. quinn gives a write all the free credit without yielding, and send
-  fairness orders packets, not writes, so a streamed send yields before each
-  piece but the first while another streamed send holds a permit
-  (Outgoing::take_turns). Without it streams run one after another and one
-  waits past the 5 s the receiver allows. Never yield after the last piece:
-  the driver would send the data before the end is queued, and the end would
-  take a datagram of its own. Pinned on one thread by
-  streams_on_a_path_take_turns_with_their_fragments, for streams and for shorts
-  past one packet; a multi-thread runtime is unmeasured, and more writers than
-  a step of credit has fragments can lag (quinn wakes blocked writers last in,
-  first out; about 14 fragments a step at the smallest window). A send returns
-  Sent (every byte acked), MaybeDelivered(TimedOut | ConnectionLost) (the
-  whole message was written and FIN queued, SendProgress set in
-  Outgoing::finish, then the deadline passed or the connection was lost
-  during the ack wait: the peer may have it, do not treat it as Failed),
-  Failed(NotOpened(TimedOut | ConnectionLost)) (no stream ever existed, so the
-  message can go another way), or Failed(TimedOut | Error) (the stream did not
-  finish, or a stop from the peer, or a source that ended or failed before its
-  first chunk). After MaybeDelivered or any Failed but NotOpened the receiver
-  may remember the id and may have dispatched the metadata, so a resend needs a
-  fresh id: under the same id it drops UDP fragments while still acking them,
-  and cancels a QUIC stream.
-  Dropping a send future resets its stream (Drop on Outgoing; quinn's own
-  drop would FINISH it, which the receiver reads as a stream that ended
-  early). A send dropped while waiting for acks after finish is not reset
-  and may still be delivered.
-  Each locally reset stream leaves one Arc<Notify> in quinn's per-
-  connection `stopped` map until the connection closes (quinn 0.11.12:
-  stopped() registers it, and a local reset produces neither the Finished
-  nor the Stopped event that removes it). Bounded by the sends aborted on
-  the connection: the path counts its own resets (a stop the peer sent,
-  surfaced through a write or through stopped(), is not one; nor is a reset
-  on a closed connection) and closes the connection past
-  recycle::SEND_ABORT_LIMIT (4096) with close code SEND_ABORT_LIMIT (M6).
-  Every write, and the wait for a source's next chunk, races the
-  stream's stopped() future and resets on a stop:
-  quinn-proto 0.11.19 does not report STOP_SENDING to a writer blocked on
-  CONNECTION flow control, so without the race a stopped stream keeps the
-  connection's window and blocks every other stream on it. Do not write
-  to a quinn SendStream without that race.
-Shadow mode (QuicPathLimits::SHADOW, accept_data = false; DEFAULT
-  accepts): a Short or Stream frame is stopped with NOT_ACCEPTING_DATA
-  right after its header decodes, before the budget lock and before any
-  metadata or payload is read, and counted (refused_not_accepting_data,
-  per path). Nothing is charged to the shared inbound budget and no budget
-  refusal is recorded, so QUIC in shadow can neither take UDP's room nor
-  leave UDP a sticky refusal. Control frames are read as usual.
-Receiving: one task per connection reads every stream (FuturesUnordered,
-  no task per stream) and only uses try_send. If that task panics it is
-  counted (receive_task_panicked) and the connection is closed with
-  close code DOWNGRADE (the peer falls back to UDP). Short
-  and Control go to bounded channels (full: dropped and counted); Stream
-  goes through the INBOUND ADAPTER (path/inbound.rs).
-Inbound adapter: a Stream's payload goes into an ordinary StreamHandle,
-  re-chunked to the UDP fragment shape (fragment i = bytes
-  [(i-1)F, iF), F = FRAGMENT_PAYLOAD_SIZE), so fork / assemble / pipe /
-  StreamIdentity / registry are unchanged. The handle is announced
-  (InboundStreamArrival, with the metadata) before the payload.
-  → Before allocating: header checks, then the path's
-    InboundStreamBudget check and charge (same cost and limits as UDP;
-    one lock from check to charge).
-    Short messages are charged too (a token rides with the message until
-    its payload is taken). Refusal: STOP_SENDING (stop_code), counted in
-    the shared InboundStreamOutcome counters, path and process-wide.
-  → Completion by BYTES: exactly total_len, then the stream's end. The
-    fragment that completes the buffer is held until the end is seen.
-    Ends early (Truncated), more bytes (Overlong), reset by the sender:
-    the handle is cancelled (consumers get Cancelled) and it is counted.
-  → Charge released only when all state is gone (Weak), as on UDP. The
-    reader's guard owns its only clone, so the charge goes when the
-    reader ends if no consumer holds one; a consumer that drops later is
-    not observed, and the charge goes at the next check() that needs
-    room or when a stream with the same id arrives (release_if_gone
-    before the StreamIdInUse test). An id is held from admission until
-    then, and is free again afterwards (completed ids are not
-    remembered).
-  → No chunk is kept: quinn's chunks are slices of the ~1200-byte
-    datagram, so header, metadata, short and control reads copy into one
-    buffer that grows as data arrives (from 64 KiB, never past the
-    declared length, exact at the end; a declared length is not allocated
-    up front). Stream payload goes into fragments, each a fresh buffer of
-    exactly its length (Rechunker::feed always copies; no fragment shares
-    an allocation with a quinn chunk, so a fragment Bytes does not keep
-    a datagram or a defragmented allocation alive). Streams
-    with no charge (header phase, control frames) have an age limit too
-    (inbound_stream_age_limit(0)).
-  → Idle and age eviction: streaming_handle_idle_timeout and
-    inbound_stream_age_limit, counted EvictedIdle / EvictedAge, checked by
-    one timer per stream on the path's clock (not the timeout_check
-    tick). Every QUIC chunk is new bytes, so every chunk is progress.
-    In simulation each stream's last armed timer stays in VirtualTime's
-    pending wakeups until its deadline (VirtualSleep has no drop
-    deregistration); the timer is replaced only when it fires.
-  → Refused ids are NOT remembered: a stopped QUIC stream cannot deliver
-    more bytes, and a new QUIC stream with that id carries the whole
-    stream. A Stream id already held on the path is refused
-    (StreamIdInUse). Dropping the path cancels streams in progress.
-One budget per peer (QUIC memory gate M3): QuicPath::with_budget charges
-  the SharedInboundBudget of the peer's UDP connection
-  (PeerConnection::inbound_budget), so a peer with both paths has ONE
-  allowance; with_limits gives a path its own budget and is for tests.
-  QuicPath::new and with_limits are #[cfg(test)]; with_budget ignores
-  limits.max_streams/max_bytes. Charges are keyed by InboundKey:
-  Udp(StreamId), Quic(StreamId), QuicShort(u32). The same numeric id on
-  both paths is two charges; never charge, test or release one path's
-  stream under another path's variant. UDP's take_expired sees only Udp keys
-  (QUIC evicts by its own timers). live_buffer_streams yields Udp and Quic keys,
-  so connection drop cancels unclaimed streams of both; the same id can appear
-  twice, and StreamIdentity tells them apart.
-  A gone UDP charge is released ONLY by UDP code (its check and sweep,
-  Releaser::Udp), so UDP's release timing is exactly main's; a UDP-only
-  node releases as before. (The dedup against restarting a stream is
-  completed_inbound_streams, not the held charge.) A QUIC admission
-  (Releaser::Quic) releases gone QUIC charges only. UDP's check and sweep
-  also release gone QUIC charges, since QUIC reads its own gone charge as
-  free; otherwise one would hold UDP's room until the path next needed
-  room, or for good once the path is gone. Pinned at the call sites by
-  udp_and_quic_paths_share_one_inbound_allowance (read_stream and
-  read_short refused on room a gone UDP charge holds),
-  a_quic_guard_releases_only_its_own_charge,
-  udp_admission_releases_its_own_gone_charges_for_room,
-  the_udp_sweep_releases_a_gone_quic_charge and
-  quic_admission_holds_one_budget_lock_from_check_to_charge (which also
-  pins Releaser::Quic in both QUIC checks). The lock is parking_lot,
-  never held across .await, and not reentrant (do not call the handle's
-  stream_count/charged_bytes while holding lock()); it may be held while
-  taking the StreamRegistry (DashMap) locks, never the reverse. UDP
-  admission holds it from check to charge, so a QUIC charge cannot take
-  the room between (pinned by
-  udp_admission_holds_one_budget_lock_from_check_to_charge).
-  Node paths are built with with_budget. What sharing costs, each accepted as
-  stated:
-  → If the UDP PeerConnection is replaced (reconnect or fallback), its session
-    ends and closes the path, so the path never outlives its connection's
-    budget handle.
-  → A UDP stream refused because QUIC filled the budget is remembered as
-    refused (sticky), and MAX_REMEMBERED_REFUSALS (4096) outstanding
-    refusals close the UDP connection. Same as UDP's own overload, but the
-    other path can now cause it. The operation retries with a fresh id.
-  → A QUIC charge whose consumer never releases it blocks UDP admissions
-    too: the UDP sweep does not evict QUIC streams. An incomplete stream ends
-    at the path's own timers. A complete one held by a stuck consumer also
-    blocks on UDP. inbound_stream_complete_charge_past_age counts those, either
-    path, once per stream. It is not a refusal, an eviction or a limit being hit:
-    it counts consumers slow to take what they were given.
-  → A gone UDP charge holds room against QUIC until UDP's next 5 s
-    timeout_check sweep (or UDP's own admission under pressure), so QUIC
-    can see BUDGET_REFUSED for up to about 5 s on room that is free.
-  → The shared Arc can keep UDP charges (and their room) alive after the
-    PeerConnection drops, and no QUIC code releases them. Its drop ends the
-    session first, so the path and the handle go with it.
-  Telemetry and logs that read the budget (sample_inbound_concurrency's
-  outstanding count, the refusal warning's open_streams/charged_bytes)
-  are peer-wide once shared and include QUIC charges.
-  With one allowance, a large UDP stream still draining can make a QUIC
-  stream refuse (BUDGET_REFUSED) where two allowances admitted it; that
-  is the intended semantics, retried like any transfer failure.
-Path recycling (quic/recycle.rs, #5940 step M6): besides the send-reset
-  limit above, the path's receive task samples the connection every
-  ACK_WATCH_TICK (2 s) and closes it with PEER_NOT_ACKNOWLEDGING when, for
-  ACK_WATCH_WINDOW (10 s), this side had ack-eliciting packets outstanding,
-  the peer acknowledged none of them, and the peer kept sending (no two
-  samples in a row without anything from it). A peer that keeps sending but
-  acknowledges none of our packets is not a conforming QUIC peer (RFC 9000 13.2.1). Newly acknowledged packets
-  are counted by AckCounting, which wraps Cubic in transport_config;
-  ConnectionStats has no such counter. Two samples in a row with nothing
-  from the peer end the window, and so does a sample with nothing
-  outstanding (in flight after the latest acknowledgements, minus losses,
-  or a send since), so recovery from an outage does not close the path.
-  quinn counts a transmit's frames, and its bytes in flight, when it builds
-  it, before the egress cap admits it. Guard 2 is therefore inactive while
-  the egress cap holds QUIC transmits: while the cap holds any (or held one
-  since the previous sample; socket::CapHolds, node-wide) no window runs on
-  any path, so on a node whose cap binds most of the time guard 2 is off
-  most of the time. Do not narrow this to the sends counted since the hold:
-  a held transmit is also in quinn's bytes in flight. A hold whose poller
-  is not polled again within socket::cap_hold_validity of the cap's rate
-  (a poller left by an ended connection) stops counting.
-  e5 constraint: SEND_ABORT_LIMIT and PEER_NOT_ACKNOWLEDGING ask the peer to
-  fall back to UDP for THIS connection only. They are not a permanent
-  downgrade: e5 must allow a new upgrade after its normal backoff.
-Control payload (quic/control.rs), the body of a Control frame, one per
-  uni stream:
-    version u8 (CONTROL_VERSION 1) | type u8 (0 Ready, 1 ReadyAck) |
-    attempt u32 BE (the UpgradeControl attempt) | caps u32 BE
-  Exactly CONTROL_LEN (10) bytes. QuicControl::decode checks the version
-  first (a later version is UnknownVersion at any length), refuses an
-  unknown type and a v1 payload of any other length (bytes appended at the
-  end too, so a field cannot be added without a version), and clears caps
-  bits outside caps::KNOWN (caps::DATA = 1, the only bit, see "Data slice").
-  The Offer's caps field is separate and stays 0.
-  A new type or field needs a new version. UpgradeControl differs: bincode
-  tolerates trailing bytes there, so it grows by caps-gated variants. A
-  sender cannot learn from these frames that the peer reads a new version,
-  because caps travels in Ready and ReadyAck themselves: Ready stays at
-  version 1 until the sender knows by another route, the caps of the Offer
-  it received (client side only) or a release floor on the peer's version,
-  as may_send_upgrade is. A refused frame reports Sent at its sender.
-  QuicPath::decode_control decodes a payload from
-  QuicInbound::controls and counts refusals per path
-  (control_unknown_version, control_unknown_type, control_malformed); they
-  are counted only through it, not by QuicControl::decode.
-Not here: export of the QUIC-only counters (per path, QuicPath::stats).
-QUIC receive flow (#5940 e5b-4):
-  The session owns one pair of data channels for its lifetime (data_channels; 256
-  each) and every path it builds delivers to them, always with try_send. The
-  connection holds the receivers (quic_shorts, quic_streams), read by two guarded
-  arms of recv's select, so nothing waits in the connection's task. Each channel's
-  recv is cancel-safe and each arm's body runs to its end with no await. With QUIC
-  off the guards are false: the 9-branch select gives a disabled branch no place in
-  the order and no part in the random draw, so the poll order and the GlobalRng
-  draws are those of the 7-branch select it replaced
-  (nine_branches_with_the_extra_guards_off_poll_as_seven).
-  A message already in a channel when its path ends is still delivered; a reader
-  still waiting for room in a full channel is dropped with the receive task and
-  counted (short_abandoned_waiting, stream_abandoned_waiting).
-  Short arm: put the hash in dispatched_msg_hashes, release the charge at once
-  (release_if_gone on the key the short carries), return the bytes. A Short is never
-  suppressed. Short after the same embedded metadata dispatches twice, as on UDP.
-  Stream arm: an id the budget holds as Udp, or in completed_inbound_streams, is
-  cancelled and counted (inbound_stream_stream_id_on_both_paths). Otherwise the id
-  goes in completed_inbound_streams, so a later UDP fragment is dropped as
-  AlreadyCompleted, and quietly: only the arm counts. A handle already cancelled (it
-  ended while it waited in the channel) is dropped with its charge. Otherwise it goes
-  to the InboundStreamRegistry and its embedded metadata through
-  is_duplicate_dispatch. The handle is not in streaming_handles: the reader task
-  pushes fragments and evicts by its own timer. The id is put in
-  completed_inbound_streams at arrival, not at completion: that LRU holds
-  COMPLETED_STREAM_MEMORY (MAX_INBOUND_STREAMS_PER_CONNECTION) ids, so an id is
-  forgotten after that many newer ones, and an eviction means a late UDP fragment
-  or a reused QUIC id with that id is taken for a new stream instead of refused.
-  Full channels: a Short or Stream whose channel is full waits in its own reader
-  future (reserve, raced with the stream's age limit) and is stopped EVICTED past
-  it; Control is still dropped and counted. A Short waits BEFORE its end is read
-  (reading the end frees the stream and returns its credit), so waiters are
-  capped by MAX_UNI_STREAMS. A Short of one packet or less
-  (fits_one_packet) is not charged, as on UDP, and is bounded by that cap and
-  the channel. A Stream arm with no registry
-  cancels the handle and releases its charge.
-  When a stream's charge goes:
-  → Reader ends with no consumer holding the buffer: at once (StreamGuard).
-  → Cancelled and registered, unclaimed: the orphan GC drops a cancelled row within
-    its 5 s interval, then the UDP sweep (5 s) or the next admission short of room.
-  → Consumer lets go later: the UDP sweep or the next admission short of room.
-  → Complete and unclaimed with the path gone and the connection alive: the orphan
-    timeout (60 s), as for UDP.
-  → Connection drop: PeerConnection::drop ends the session and cancels every
-    unclaimed stream of both paths. Nothing needs the room after that.
-  A UDP session's timers keep running: nothing here writes last_received_nanos or
-  last_inbound_nanos. sample_inbound_concurrency does not run on these arms.
-  record_inbound_completed does: a Short counts its payload at the arm, a Stream
-  counts its declared length at arrival (UDP counts at completion, so a QUIC stream
-  that later fails is counted too).
-  take_complete_past_age compares the sweep's clock with each charge's admission
-  clock. Production shares one (the connection's) across both paths; in
-  simulation the QUIC path charges on the virtual clock and a UDP sweep may pass
-  another, so there the comparison is across two clocks.
-```
+**Frame header** (one message per uni stream: 18-byte header, metadata, payload, end)
+- `FrameHeader::decode` refuses, never panics: unknown version or kind; `total_len` 0 or > `MAX_STREAM_TOTAL_BYTES` (Short, Stream, StreamZstd; StreamZstd also requires `total_len > 8`); Control 0 or > `MAX_CONTROL_BYTES` (4 KiB); fewer than 18 bytes.
+- Also refused: `metadata_len` > `MAX_METADATA_BYTES` (1120; larger metadata is left out, as on UDP); metadata or nonzero `stream_id` on Short/Control; a Stream/StreamZstd id not caller-named.
+- The sender builds headers through the same checks. New header fields need a new version; a new kind (`StreamZstd`, kind 3) is refused as `UnknownKind` by older peers and must be version-gated (`WIRE_ZSTD_MIN_VERSION`).
+
+**Sending** (`send_short_bounded` / `send_stream_bounded` / `send_stream_chunks_bounded` / `send_control_bounded`)
+- Sent is NOT delivered: a refusal or a drop for a full channel can read as success at the sender.
+- Every node send MUST use a `send_*_bounded` method (`path/bounded.rs`, `SendDeadlines`, `QuicPath::stream_deadlines`), or it can wait as long as the connection lives.
+- `send_stream_chunks_bounded` resets the stream if the source fails or delivers a different length; it takes no permit or stream before the first chunk.
+- Streamed sends and multi-packet Shorts hold a `STREAMED_SEND_LIMIT` (48) permit until acked, stopped or reset; short/control stay within the reserve (`a_short_still_sends_while_streamed_messages_are_blocked`).
+- Do NOT cap permits to the peer's limit (it starts at `DATA_START_UNI_STREAMS`, raises only when busy); a send past it ends `NotOpened(NoCredit)`, never `MaybeDelivered`. On an upgraded path that goes on UDP; on a native path (no UDP session) it is sent again on the same path up to `NOT_OPENED_RETRIES` (2) times (`QuicPath::retry_not_opened`, only while the path still takes data; a pipe does not retry), then dropped. A wait on this side's own resources ends `NotOpened(TimedOut)` and is not retried.
+- A one-packet Short's background ack wait is bounded (`ACK_WAITS_WITHOUT_PERMIT`, `SHORT_ACK_WAIT`, then reset), so a peer withholding acks cannot make the path hold a task each.
+- The driver reserves a ReadyAck's stream before data (`QuicPath::control_first`).
+- Bounded-send timers MUST use `TimeSource::sleep_cancelable`; plain `sleep` keeps its VirtualTime wakeup until the deadline.
+- A streamed send past `STREAMED_SEND_LIMIT` waits for a permit without opening a stream, and that wait MUST race `connection.closed()`: the semaphore never closes, so it would hang on a closed connection.
+- Every write and source-chunk wait MUST race the stream's `stopped()` and reset on a stop: quinn-proto does not report STOP_SENDING to a writer blocked on connection flow control.
+- Dropping a send future before finish resets its stream (`Drop` on `Outgoing`); quinn's drop would FINISH it, read as an early end. One dropped while waiting for acks after finish is NOT reset and may still be delivered, except when its own deadline ended the wait or a Short/control frame's background wait hits `SHORT_ACK_WAIT`: those are reset.
+- `MaybeDelivered(..)` means the whole message was written and the peer may have it: not a Failed. `Failed(NotOpened(..))` can go another way. `Failed(TimedOut)` counts toward `SEND_ABORT_LIMIT`, `NotOpened` does not. `MaybeDelivered(TimedOut)` counts toward the stall close, `NotOpened(..)` (a wait to open, TimedOut or NoCredit) does not.
+- After `MaybeDelivered` or any Failed but `NotOpened` a resend needs a FRESH id: the receiver drops UDP fragments under the old id (still acking them) and cancels a QUIC stream.
+- A `NOT_ACCEPTING_DATA` stop means the sender's gating is wrong: log, send on UDP, do not retry on this path (a native path closes instead).
+
+**Send deadlines and gap**
+- The gap is judged on CONNECTION progress (`bounded::ConnectionWatch`): out only after its own gap AND no new ack for `STALL_PROGRESS_WINDOW`; never past total. Cap holds count only within `route::hold_credit` of the last ack.
+- A stalled source is bounded by `SendDeadlines::source_gap`; control sends have no gap. A pipe whose sink is UDP keeps 5 s (its receiver gives up then); a QUIC pipe takes min(source gap, `receiver_gap`).
+- A streamed send yields before each piece but the first while another holds a permit (`Outgoing::take_turns`); NEVER yield after the last piece, or the end takes a datagram of its own.
+
+**Shadow mode** (`QuicPathLimits::SHADOW`, `accept_data = false`; DEFAULT accepts)
+- Short/Stream frames are stopped with `NOT_ACCEPTING_DATA` right after the header decodes, before the budget lock or any body read; nothing is charged, so shadow QUIC cannot take UDP's room. Control is read as usual.
+
+**Receiving**
+- One task per connection reads every stream and only uses `try_send`; a panic closes with `DOWNGRADE`. Short/Control channels are bounded (full: dropped, counted); Stream goes through `path/inbound.rs`.
+- NEVER read a stream in order (`read_chunk(_, true)`) on a path, or let a stream switch from in-order to unordered reads: every bound assumes unordered reads.
+- NEVER keep bytes read before the header outside the staging cap: an unordered read returns the peer's credit for every byte.
+- A reader never stops reading, even waiting for channel room: a byte past the declared end is `Overlong` at once, and reading the end frees quinn's slot.
+- NEVER charge or refuse a one-packet Short after its body is read: its sender may already read Sent, and a refusal loses it.
+- A connection's streams may hold at most `budget::gap_cap` gap ranges, past which the stream is stopped `EVICTED`; a second trip in `STAGED_TRIP_WINDOW` closes with `OVER_BUDGET`.
+- GRO stays off (`max_receive_segments` 1, pinned); quinn-proto must be 0.11.17 or later.
+
+**Inbound adapter**
+- A Stream payload goes into an ordinary `StreamHandle` (UDP fragment shape), announced (`InboundStreamArrival`) before the payload.
+- Before allocating: header checks, then the `InboundStreamBudget` check and charge under one lock; Shorts are charged too. Refusal is STOP_SENDING (`stop_code`).
+- Completion is by BYTES: exactly `total_len`, then the end. Early end (`Truncated`), extra bytes (`Overlong`) or sender reset cancels the handle (`Cancelled`).
+- The charge is released only when all state is gone (`Weak`). No quinn chunk is kept (it may pin a larger allocation): reads copy into buffers. Buffers grow to the highest offset received (doubling, never past the declared length, exact at the end); NEVER allocate the declared length up front. A throttled age-limit expiry is counted `ThrottledPastAge`, never `EvictedIdle`/`EvictedAge`.
+- While `ConnMeter::throttled_since` holds, a progressing stream's idle timer is paused (age limit still applies); a stream with no byte is never paused.
+- A relay pipe (`pipe_stream_on_path`) does NOT wait out its upstream's throttle. Refused ids are NOT remembered; an id already held is refused (`StreamIdInUse`).
+
+**One budget per peer** (QUIC memory gate M3)
+- `QuicPath::with_budget` charges the peer's UDP `SharedInboundBudget`: ONE allowance for both paths. Node paths MUST use `with_budget`; `new` / `with_limits` are `#[cfg(test)]`.
+- Charges are keyed by `InboundKey` (`Udp`, `Quic`, `QuicShort`): never charge, test or release one path's stream under another's variant.
+- A gone UDP charge is released ONLY by UDP code (`Releaser::Udp`), keeping UDP's release timing exactly main's; QUIC releases only QUIC charges; UDP's check and sweep also release gone QUIC ones (`udp_and_quic_paths_share_one_inbound_allowance`).
+- The budget lock is `parking_lot`, never held across `.await`, not reentrant; it may be held while taking `StreamRegistry` locks, never the reverse.
+
+**Path recycling and liveness** (`quic/recycle.rs`, #5940 M6; all close with `PEER_NOT_ACKNOWLEDGING`)
+- Guard 2 is inactive while the egress cap holds THIS connection's transmits. `socket::CapHolds` is per connection (#6128), NEVER node-wide (a capped node always has one held); `fallback_pollers` must stay 0. Do NOT narrow `CapHolds` to sends counted since the hold: a held transmit is also in quinn's bytes in flight.
+- Dark: outages shorter than the window must survive any probe backoff (`the_dark_rule_waits_out_the_probe_backoff_of_an_ack_only_peer`). The dark close applies only to a data path with no UDP session (`DARK_CLOSES_WITH_UDP` false); quinn's idle timeout ends the rest, since closing dropped Shorts a recovering path delivers.
+- Credit-starved (`CreditWatch`): a path limited by its congestion window, shared uplink or egress cap NEVER counts (`a_congestion_limited_path_under_the_floor_rate_is_never_closed`).
+- Stream credit withheld (`StreamCreditWatch`) closes after `STREAM_CREDIT_WINDOW` (60 s, not 10: honest receivers lower the limit per waiting Short).
+- A send timeout before its stream opened (source, permit or stream credit wait) is back-pressure and does NOT count toward the stall close (`route::timed_out`).
+- A stream's end ack is awaited a bounded time (`SendDeadlines::ack_wait`), then `MaybeDelivered(TimedOut)` and reset. `SHORT_ACK_WAIT` must stay above `UDP_PATH_DARK_END_MAX` + keepalive (compile-time assertion).
+- Late ends (`LateEndCheck`; `quic_late_end_<kind>` counts them, `quic_late_end_judged_<kind>` counts ends that reached the proof point, once per end, the denominator): three episodes (late ends within 60 s of each other are one) in 30 min count a would-close on every path; closing a native path is behind `LATE_ENDS_CLOSE_NATIVE` (false, ships dark until the D-3 flag day) and a path with a UDP session is never closed (`LATE_ENDS_CLOSES_WITH_UDP` false); no field positive exists. Ack waits expired (#6205): closes a native path only (`ACK_WAITS_EXPIRED_CLOSES_WITH_UDP` false); #6205 gates UDP removal. A reset at an expired wait is a STRIKE only with evidence the peer is alive and the end went out (`StrikeCheck`).
+- No strike while the cap holds a transmit, after a late timer wake (`LATE_WAKE_SLACK`), after a long-dark spell, or on a slow path. `ACK_WAIT_EXPIRY_LIMIT` strikes in a window is a would-close; acks NEVER reset the count (`ack_wait_expiries_count_a_would_close_whatever_else_is_acknowledged`).
+- Stream age (`BodyReader::set_stream_age`): past `inbound_stream_age_limit(len)` a stream stays only while its CONNECTION reads at least 32 KiB/s (per connection: quinn shares round-robin), up to `STREAM_AGE_LIMIT`.
+- The path closes past `recycle::SEND_ABORT_LIMIT` (4096) of its own resets. e5 constraint: `SEND_ABORT_LIMIT` and `PEER_NOT_ACKNOWLEDGING` ask the peer to fall back to UDP for THIS connection only: e5 must allow a new upgrade after its normal backoff.
+
+**Control payload** (`quic/control.rs`): `version u8 (CONTROL_VERSION 1) | type u8 (0 Ready, 1 ReadyAck) | attempt u32 | caps u32`, exactly `CONTROL_LEN` (10) bytes.
+- `QuicControl::decode` checks the version first (a later version is `UnknownVersion` at any length), refuses an unknown type and any other v1 length (appended bytes too), and clears caps bits outside `caps::KNOWN`.
+- Control refusals are counted per path only through `QuicPath::decode_control` (`control_unknown_version`, `control_unknown_type`, `control_malformed`), not by `QuicControl::decode`; do not count them in both.
+- A new type or field needs a new version (`UpgradeControl` instead grows by caps-gated variants). Ready stays at version 1 until the sender knows the peer reads newer by another route (Offer caps, release floor).
+
+**Send route** (#5940 e5b-6, `quic/upgrade/data_route.rs`, `peer_connection/quic_send.rs`, `quic/path/route.rs`)
+- A message has one route, chosen when sent (`QuicPathState::data_route`): held only once both sides set the data bit (`Action::EnableData`), unless the peer refused. None with QUIC off (no task or `GlobalRng` draw added), in shadow, after teardown.
+- NOTHING HERE WAITS IN THE CONNECTION'S TASK: one-packet messages `try_send` into a per-path queue (`DataRoute::queue_short`; full or closed: UDP at once); larger messages, Streams and pipes run as tasks in `outbound_stream_futures`.
+- One worker per path holds at most `MAX_UNI_STREAMS` `send_short_bounded` calls (or the queue never fills); on `connection.closed()` it hands what it holds to UDP.
+- A message goes on UDP only when the outcome proves the receiver cannot deliver it (`route::next_step`). `MaybeDelivered`: NEVER resent; a stream reports `Dropped` (`Delivered` would let the broadcast queue record state the peer may lack).
+- `Failed(NotOpened)` (after the native-path retries, where there is no UDP), unbuildable frame, `NOT_ACCEPTING_DATA`: UDP. `Failed(TimedOut)` / connection lost, `BUDGET_REFUSED`: Short on UDP, Stream `Dropped`. Other stops, Source, `LengthMismatch`: `Dropped`.
+- A stream that opened never goes again under its id (the operation layer retries with a fresh id, `OutboundStreamFailed`). A source that ends or fails before its first chunk is `Dropped`.
+- Stall close: `STALLED_SENDS_LIMIT` timeouts in a row close with `DOWNGRADE` (`route::StallCount`), counting only while nothing was newly acked within `STALL_PROGRESS_WINDOW`; a pipe timing out on its source does not count (`WatchedSource`). The window MUST stay: without it a busy relay or slow consumer is closed and loses what readers hold.
+- Suspect path (`is_suspect`): after the first counted send timeout `data_route()` gives no route and new data goes on UDP; sends already on the path stay (a resend could deliver twice). It takes data again (`suspect_left`) after the ack count moved.
+- `NOT_ACCEPTING_DATA` at the sender: log once per path, count every time (`data_refused`), new sends go on UDP. `send_data` has three states so a send racing the refusal does not trip `debug_assert_carries_data`; keep all three.
+- A path whose data bit is 0 stops the first data frame with `NOT_ACCEPTING_DATA` and closes with `DOWNGRADE` after `REFUSAL_CLOSE_DELAY` (`closed_refusing_data`); without the close an acked one-packet Short is lost.
+
+**QUIC receive flow** (#5940 e5b-4)
+- The session owns one pair of data channels (`data_channels`); paths deliver with `try_send`. Two guarded `recv` select arms read them: nothing waits in the connection's task, arm bodies have no await. With QUIC off poll order and `GlobalRng` draws must match the old 7-branch select (`nine_branches_with_the_extra_guards_off_poll_as_seven`).
+- Short arm: hash into `dispatched_msg_hashes`, release the charge at once (`release_if_gone`). A Short is NEVER suppressed; the same embedded metadata dispatches twice, as on UDP.
+- Stream arm: an id held as Udp or in `completed_inbound_streams` is cancelled and counted; else it goes into `completed_inbound_streams` AT ARRIVAL, not completion, so a later UDP fragment is `AlreadyCompleted`. The handle goes to the `InboundStreamRegistry` (not `streaming_handles`).
+- A Short or Stream with a full channel waits in its own reader, stopped `EVICTED` past the age limit; Control is dropped and counted. A waiting Stream keeps reading so it does not hold the sender's credit.
+- A Short waits BEFORE its end is read (reading the end frees the stream), so waiters stay capped by the stream limit. A one-packet Short is not charged.
+
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC framing and path (`quic/framing.rs`, `quic/path.rs`, #5940 step e3)
 
 #### QUIC errors, close codes and liveness (`quic/error.rs`, `quic/liveness.rs`, #5940 step e4)
 
-Dead code in production while QUIC carries no traffic: with `transport-quic`
-off no endpoint is built and the transport reports `Disabled`.
+- `quic/error.rs` maps every quinn error to one `QuicErrorKind` by EXHAUSTIVE match; do NOT match quinn errors elsewhere, convert and match the kind.
+- Reset/Stopped are TRANSIENT except codes refusing the message itself: HEADER_REFUSED, OVERLONG, FRAGMENT_REFUSED, NOT_ACCEPTING_DATA, LENGTH_MISMATCH (`stop_is_retryable`/`reset_is_retryable`).
+- Use `QuicEndpoint::error_kind` (`error::attribute`), not the bare mapping: connection-scope kinds become EndpointDown while Down, EXCEPT `Refused{IdentityMismatch}` (security signal). e5 MUST NOT act irreversibly on `Protocol{0x1}` without re-checking `availability().not_up()`.
+- A connection-scope QUIC error ends the QUIC path only: e5 falls back inside the transport and NEVER surfaces it to operations.
+- Close/stop/reset codes are WIRE VALUES: NEVER renumber; add at the next free value (0x0B). Ranges: 0x00-0x0f CONNECTION_CLOSE, 0x10-0x1f STOP_SENDING, 0x20-0x2f RESET_STREAM; each in its module's `ALL` (compile-time and source-scrape checked). Unknown codes read as ConnectionLost.
+- Close codes: NODE_DROPPED_PEER 0, DOWNGRADE 1, IDENTITY_MISMATCH 2, SEND_ABORT_LIMIT 3, PEER_NOT_ACKNOWLEDGING 4, CONTROL_REFUSED 5, SESSION_ENDED 6, RECYCLE_FOR_DATA 7 (sent ONLY to a peer with `caps::RECYCLES`; see "Data slice"), OVER_BUDGET 8, VERSION_INCOMPATIBLE 9 and HELLO_REFUSED 10 (native connections ONLY).
+- Every close goes through `QuicCloser` (one closer wins, once); NEVER call quinn's close with a bare number.
+- NEVER feed endpoint death to `ListenerExit` (it exits the node). Sole exception: a gateway with `FREENET_SUPERVISED=1` (`gateway_quic_restarts`; `INVOCATION_ID` alone does not count) exits `QuicEndpointDown`/`QuicCooldownEnded`, code 42, NEVER fast-crash 45; recorded first via `breaker::note_endpoint_down_exit`, unrecordable or `quic-ignore-crash-breaker` deaths do not exit.
+- The node needs `panic = "unwind"`; `QuicEndpoint::bind` refuses `panic = "abort"` (`require_unwinding`) and QUIC runs off.
+- Socket-adapter panics (`poll_recv`, `try_send`, `poll_writable`) are caught before quinn; `adapter_panicked` marks Down; the call returns an io error, NEVER `Ready(Ok)`/`Ok`, and later calls return it first.
+- After an adapter panic NOTHING more leaves the endpoint (no CONNECTION_CLOSE; `an_adapter_panic_ends_every_connection_and_counts_once`); on every Down each watcher closes locally with DOWNGRADE.
+- `connect` refuses when Down or the adapter flag is set (`refuses_connects`); the `try_send` flag check is the only guard on quinn's `respond()` path.
+- Quinn is PINNED `freenet-quinn = "=0.11.13"` (+ `freenet-quinn-proto`) because liveness relies on quinn internals: re-check before bumping; return to upstream once quinn#2987 ships.
+- A panic in quinn's own driver code is an ENDPOINT DEATH, a controlled exit (#6184): `EndpointHealth::quinn_panicked`; supervised nodes exit via `QuicEndpointDown`, others move paths to UDP.
+- Do NOT add per-call guards or catch-and-leak around quinn. Stop calling quinn once the endpoint is not Up (`refuses_connects`, `biased` accept select, router DROPS attempts). Nothing run during an unwind may call quinn (a Drop close/reset is a second panic and aborts).
+- Do NOT skip closes on the endpoint-wide `quinn_may_be_poisoned` flag (skips the watcher's close of sound connections).
+- Breaker (`quic/breaker.rs`): an uncontained panic trips it next start. Gateways on Linux/macOS: ANY abnormal end of a QUIC-enabled run trips the next start (cooldown 15 min doubling to 4 h; peer 24 h). Peers and Windows/boot-identity-less gateways use SHORT RUNS (only a run under 10 min that recorded a QUIC panic counts, each start within 24 h of the previous): peer trips after two (below the rollback's three; `peer_breaker_trips_before_the_crash_loop_rollback`), gateway after three. Ordinary stops never count. The `legacy_verdict` shadow NEVER changes whether QUIC runs.
+- With no UDP fallback (`breaker::UDP_FALLBACK`, set by the UDP-removal release), a peer trips at three and its trip keeps QUIC on with start backoff and an immediate update check. Flipping the constant also turns on `quic/fatal_exit.rs` (dark today, no runtime switch): before a transport-fatal exit (endpoint death, driver death, planned cooldown restart) a supervised node runs the binary's registered update check, bounded at 20 s (`FATAL_EXIT_UPDATE_CHECK_TIMEOUT`, under the unit's 45 s `TimeoutStopSec`), which only pre-downloads (`ExecStopPost` installs); a stop during it exits 0. A QUIC endpoint that cannot be built then ends the node too (exit 45 when the supervisor opted in to fast-crash, else 42; the opt-in MUST be registered BEFORE the node is built, the exit runs inside `build`); an unsupervised node exits at once without the check. A hook panic is contained (exit code unchanged); a failed check never blocks the exit.
+- Availability is per endpoint: Disabled, Down and Released are final for an endpoint (a node that rebuilds its endpoint holds its own settable watch that goes Down then Up; each dead endpoint's watch keeps its Down); `spawn_accept_loop` is called once per endpoint, holds no owner share and PARKS instead of returning (the monitor treats any task end as node failure).
+- QUIC endpoint rebuild (`quic/rebuild.rs`, #6272; dark: `ENDPOINT_REBUILD` false unless a test turns it on, so no production node rebuilds and a supervised node exits for a restart): an unsupervised node whose endpoint died rebuilds it on its one socket after a backoff (1 s doubling to 5 min, +-20% jitter; reset only after `REBUILD_STABLE`). The rebuild loop OWNS the accept loop and attempt router (`spawn_accept_loop_with`, `spawn_attempt_router_with`) as the task `quic_endpoint_rebuild`; a task that ends while the endpoint stays up still ends the node.
+- Declaration order is load-bearing: `QuicEndpoint`'s owner field MUST stay declared before the endpoint (so Released is stored first); the `QuicPathState` field MUST stay declared before `inbound_budget` in `PeerConnection`.
+- Register tasks started from the transport open path with `BackgroundTaskMonitor::late_registrar()`, NOT `register()` (the monitor drains before the transport opens, so `register()` tasks go unmonitored).
 
-```
-Errors: TransportError::Quic(QuicError), beside TransportError::Udp and
-  opaque like it (classify with scope()). quic/error.rs maps every quinn
-  ConnectionError / ConnectError / WriteError / ReadError and the e3
-  QuicSendError / HeaderError / QuicConnectError / QuicAllowError to one
-  QuicErrorKind, with exhaustive matches (a new quinn variant does not
-  compile until it has a kind); path/inbound.rs reads through the same
-  mapping. Do not match quinn errors elsewhere to decide what to do;
-  convert and match the kind.
-  → Reset{code} (the peer reset a stream we read, or we reset our own
-    send: SENDER_ABORTED when its source failed, LENGTH_MISMATCH when it
-    delivered the wrong length) and Stopped{code} (the peer sent
-    STOP_SENDING) are TRANSIENT, like UDP's OutboundStreamFailed, except
-    the codes that refuse the message itself: HEADER_REFUSED, OVERLONG,
-    FRAGMENT_REFUSED (the receiver's buffer refused a fragment; distinct
-    from CANCELLED, which means the consumer is gone), NOT_ACCEPTING_DATA
-    (the path accepts no data for as long as it lives) and LENGTH_MISMATCH
-    (stop_is_retryable, reset_is_retryable: classified per namespace, so
-    a reset carrying a deterministic stop value, or a stop carrying
-    LENGTH_MISMATCH's value, is retryable).
-  → Stream scope (fails the same way again): those codes, InvalidFrame,
-    StreamClosed (a local misuse of quinn's stream API).
-  → Connection scope: ConnectionLost (peer closed with NODE_DROPPED_PEER
-    or an unknown code, closed here, NO_ERROR, stateless reset),
-    TimedOut, EndpointDown, Protocol{code} (any other transport error,
-    including a LOCAL INTERNAL_ERROR: quinn raises it for a dropped
-    endpoint driver, but quinn-proto 0.11.19 also raises it on a healthy
-    endpoint for a peer leaving too many gaps in a stream or crypto
-    buffer, so the code alone does not blame the endpoint),
-    Refused{reason}:
-    Handshake (a TLS alert, codes 0x100 to 0x1ff), Version,
-    ConnectionRefused (CONNECTION_REFUSED), Downgrade and
-    IdentityMismatch (the peer's close codes), AllowSetFull, KeyConflict,
-    UnusableKey, Local.
-  → Attribution: error::attribute(availability, kind) turns every
-    connection-scope kind into EndpointDown while the endpoint is Down,
-    whichever error it came from (a connection error, a read or write or
-    path send that lost its connection, a connect), except
-    Refused{IdentityMismatch}, a security signal kept visible;
-    stream-scope kinds are unchanged. QuicEndpoint::error_kind applies it
-    with the endpoint's availability: use it, not the bare mapping, to
-    decide what to do (after endpoint death quinn reports an
-    INTERNAL_ERROR or, once its implicit close ran, LocallyClosed).
-    Window: quinn's EndpointDriver::drop ends the connections before the
-    watcher records Down, so on a multi-thread runtime a connection can
-    end as Protocol{0x1} while the availability still reads Up. e5 must
-    not take an irreversible per-peer action on Protocol{0x1} without
-    re-checking after a short timeout on availability().not_up() (which
-    never returns while the endpoint is healthy).
-  → A connection-scope QUIC error ends the QUIC path only. e5 handles it
-    inside the transport (fallback to the UDP session, which stays up)
-    and never surfaces it to operations.
-Application error codes, one range per QUIC frame type, all one-byte
-  varints; each module lists its codes in ALL, the compile-time check in
-  quic/error.rs refuses an out-of-range or duplicated code, and a
-  source-scrape test refuses a code constant missing from ALL:
-    0x00..=0x0f CONNECTION_CLOSE: close_code::NODE_DROPPED_PEER 0,
-                DOWNGRADE 1 (fall back to UDP), IDENTITY_MISMATCH 2,
-                SEND_ABORT_LIMIT 3 and PEER_NOT_ACKNOWLEDGING 4 (path
-                recycling, M6; the peer reads both as Downgrade),
-                CONTROL_REFUSED 5 (a control frame of an unknown version or
-                type arrived during path setup; the peer reads it as
-                Downgrade, a node without this code as ConnectionLost)
-    0x10..=0x1f STOP_SENDING: path::stop_code (receiver refusals;
-                NOT_ACCEPTING_DATA 0x19 is a shadow path refusing data. Data
-                may be sent only after caps negotiation, so it is a counter
-                and not a fallback signal a sender can rely on: a small
-                message can be fully acked before the stop arrives)
-    0x20..=0x2f RESET_STREAM: path::reset_code (sender gave up)
-  The scrape test checks every constant by name against ALL, and
-  close_code::ALL against the QuicCloseCode variants.
-  The close codes are wire values a peer on another release reads: never
-  renumber them; add a new code at the next free value. A code the peer
-  does not know reads as ConnectionLost. Every close the QUIC code sends
-  goes through the connection's QuicCloser (QuicConnection::close and
-  Drop, which sends NODE_DROPPED_PEER, and the path's receive
-  supervisor, which shares the closer): a flag swapped once per
-  connection lets exactly one caller, on any thread, close it, and only
-  if it is still open, so a second or concurrent close neither replaces
-  the peer's reason nor counts again. Never call quinn's close with a
-  bare number.
-Liveness ("alive" = the endpoint driver has not ENDED; it does not mean
-  the endpoint is making progress): quinn spawns its endpoint driver
-  itself and keeps no handle. QuicRuntime wraps the FIRST task quinn
-  spawns, which is the endpoint driver (Endpoint::new_with_abstract_socket
-  spawns it before returning; later spawns are connection drivers). When
-  that driver's future RETURNS while the node holds the endpoint, the
-  endpoint's QuicAvailability turns Down for good, once, with a WARN and
-  quic_endpoint_down. Its connections end, accept() returns None and
-  connect() fails as EndpointDown. The UDP transport is untouched.
-  → NEVER feed endpoint death to ListenerExit: that exits the node.
-  → quinn's driver returns only on a receive I/O error. QuicSocket returns
-    one only after it caught a panic (below); tests inject one
-    (socket::SocketFaults::fail_receive).
-  → PANICS. The node relies on panic = "unwind". A build with
-    panic = "abort" still compiles, but QuicEndpoint::bind refuses
-    (require_unwinding, through bind_checked so tests drive it) and the
-    node runs with QUIC off; log_startup says so instead of describing the
-    configured mode. This covers a profile-level abort only.
-    CONTAINED: a panic in the socket adapter (QuicSocket::poll_recv,
-    try_send, QuicPoller::poll_writable), which quinn calls holding its
-    endpoint or connection state lock. The adapter catches it before it
-    unwinds into quinn (no lock poisoned), and
-    EndpointHealth::adapter_panicked turns the endpoint Down, counts
-    quic_adapter_panicked once per endpoint and logs ERROR once (quinn
-    also logs its own ERROR "I/O error" for each of its drivers that ends
-    with the error, so expect up to one such line per connection). The call
-    returns an io error (never Ready(Ok)/Ok, which would make a lasting
-    fault repeat on every transmit), ending that driver. From then on
-    every adapter call returns that error before the adapter's own code
-    runs (one AtomicBool load), so a lasting fault is hit once per
-    endpoint, and the adapter wakes the endpoint driver so it ends
-    promptly.
-  → After an adapter panic NOTHING more leaves the endpoint: no
-    CONNECTION_CLOSE reaches any peer, and peers find out from their own
-    idle timeout. Sending one would not work anyway: EndpointDriver::drop
-    drops each connection's event channel, and a connection driver that
-    sees that ends with INTERNAL_ERROR before it transmits (quinn 0.11.12
-    ConnectionDriver::poll). Pinned by
-    an_adapter_panic_ends_every_connection_and_counts_once.
-  → On EVERY Down (a returned driver too) each connection's watcher closes
-    it locally with DOWNGRADE; that is what fails calls waiting on a
-    driver that ended. QuicCloser counts a close in quic_close_sent_* only
-    while it can be sent (EndpointHealth::closes_can_be_sent: not Down,
-    no adapter panic), so the watcher's close and any close after an
-    adapter panic are not counted. Released alone closes nothing. An
-    adapter panic after Released is counted and logged but leaves it
-    Released; since every send of the endpoint then fails (which can end
-    any connection driver without closing its connection), each watcher
-    also closes its connection when EndpointHealth::adapter_panic_watch
-    turns true (pinned by an_adapter_panic_after_release_closes_its_connections).
-  → connect refuses before quinn sees the attempt when the endpoint is
-    Down or the adapter flag is set (EndpointHealth::refuses_connects).
-    After a driver return quinn already refuses; after an adapter panic it
-    refuses only once the woken endpoint driver has run again and been
-    dropped, and on a multi-thread runtime a connect in that window would
-    send an Initial (pinned by
-    after_down_nothing_reaches_the_wire_before_quinn_notices).
-  → The try_send flag check is the only guard on quinn's endpoint-driver
-    respond() path (stateless reset, version negotiation, Retry, a close
-    for a refused attempt), which calls try_send with no poll_writable
-    (pinned by the_adapter_refuses_sends_after_a_panic_without_running).
-  → These claims depend on quinn 0.11.12 internals, so quinn is pinned
-    "=0.11.12" in crates/core/Cargo.toml; re-check them before bumping it.
-  → A handshake in flight ends with an error that reads as EndpointDown,
-    through quinn: an adapter panic in that connection's driver ends the
-    driver with an error, and dropping it drops the second-to-last
-    connection reference, so ConnectionRef::drop closes it; a panic
-    elsewhere ends the endpoint driver, whose drop ends the connection.
-    connect/establish release their permit. Pinned by the
-    a_panic_during_*_ends_the_handshake_* and
-    a_*_panic_during_connect_ends_the_handshake tests.
-  → QUIC stays off until the node restarts. Also contained, per
-    connection: a panic in the path's receive task (DOWNGRADE that
-    connection, receive_task_panicked, not quic_adapter_panicked).
-  → NOT CONTAINED: a panic in quinn's own endpoint- or connection-driver
-    code, or in the node's runtime adapter that quinn calls under the same
-    lock (QuicRuntime::now, QuicTimer::reset/poll and the TimeSource's
-    sleep_until; they have no error to return a panic as). quinn 0.11.12
-    polls each driver holding a std Mutex it locks with .lock().unwrap(),
-    so the panic poisons it, and quinn's destructors unwrap the poisoned
-    lock. quinn spawns the endpoint driver inside its own async block, the
-    unwind drops it there (before any catch around the spawned future),
-    and EndpointDriver::drop (endpoint.rs:403) then EndpointRef::drop
-    (:724) lock the poisoned mutex: always an abort, pinned by
-    a_panic_unwinding_through_the_endpoint_driver_still_aborts. SendStream,
-    RecvStream and the last Connection handle lock in Drop, so a
-    connection-driver panic can abort when another task drops one. The
-    fix is upstream in quinn (tolerate a poisoned lock in those
-    destructors, both :403 and :724 for the endpoint driver). Do not add
-    catch-and-leak machinery around quinn here: it cannot cover the
-    stream and connection destructors, which run in the node's own tasks.
-  → Telling them apart: a caught adapter panic leaves the process running
-    (ERROR log, quic_adapter_panicked, quic_endpoint_down) and leaves no
-    crash-loop breaker state, so QUIC comes back on the next start, and a
-    deterministic fault recurs once per start. A panic that is not
-    contained aborts the process, and the next start trips the breaker
-    (quic_breaker_trips, see quic/breaker.rs).
-  → When the node drops its last handle, the availability is Released
-    (final; the first final state stored wins, so a release and a
-    driver return racing never overwrite each other) and the driver's
-    later return is not reported (QuicEndpoint's
-    owner field is declared before the endpoint, so the release is stored
-    first; quinn's handle count is Relaxed, but the last drop and the
-    driver's return both take quinn's state mutex, which orders them).
-    A driver task dropped unfinished (runtime shutdown) is not reported.
-  → QuicAvailabilityWatch (QuicEndpoint::availability, and
-    OutboundConnectionHandler::quic_availability, which is Disabled with
-    no endpoint): get() any time, not_up() to wait. Disabled, Down and
-    Released are final, and not_up() returns them at once every time.
-    Availability is per endpoint, one per node (so per process in
-    production, per node in simulation).
-  → QuicEndpoint::spawn_accept_loop registers the accept loop through a
-    LateRegistrar as quic_accept_loop. The node starts it when it opens the
-    transport with an endpoint (UdpTransportConfig::task_registrar; tools
-    and tests that pass none start no loop). It holds an EndpointCore
-    (no owner share), so it does not keep the endpoint alive: when the
-    node drops its last handle it sees Released, drops the core (quinn's
-    driver ends, the socket is let go) and stops. It also stops when
-    accept() returns None or the consumer is gone (WARN). It PARKS
-    instead of returning, because the monitor treats any end of a task as
-    a node failure, and drops its Sender first, so the consumer's recv()
-    returns None once drained. The parked task is aborted when the node
-    stops: when the monitor's wait future resolves or is dropped, it aborts
-    every task registered through a LateRegistrar (a JoinHandle dropped
-    alone only detaches its task), and one registered after that is
-    aborted at once. A monitor never waited on (in-memory simulation
-    nodes) aborts them when it and its last registrar are dropped. Attempts still queued each hold a quinn
-    Incoming, which holds the endpoint: they keep quinn's driver and the
-    socket alive until drained or dropped. Call it once per endpoint (a
-    second call warns and starts nothing). It hands attempts on with
-    try_send; a full queue ignores the attempt and counts it
-    (accept_queue_full, WARN on the first and every 1024th). Cloning an
-    EndpointCore keeps quinn's endpoint, driver and socket alive WITHOUT
-    an owner share; only the accept loop holds one.
-  → run_node drains the monitor (wait_for_any_exit) BEFORE the event
-    listener opens the transport, so a task registered from the
-    transport's open path with register() is not monitored (logged at
-    ERROR). BackgroundTaskMonitor::late_registrar() gives a handle whose
-    registrations, before or after the drain, the future returned by
-    wait_for_any_exit also watches; use it for any task started from the
-    transport's open path.
-Tests: one row per quinn variant and per stop/reset code in
-  quic/error/tests.rs; each close code sent by either side and seen by
-  the peer as that code and kind; the receive-task panic seen as
-  DOWNGRADE; a panic in the socket adapter (receive; and a lasting one in
-  send or write readiness, hit exactly once) turns Down, stops upgrades
-  (QuicPolicy) and leaves the process running (child process, so an
-  abort fails one test); with two connections both end, the fault is
-  counted once and nothing more leaves the endpoint; in the window before
-  quinn notices Down, sends and connects put nothing on the wire; a panic
-  during a handshake (write readiness, send, receive) ends it; a panic
-  through quinn's endpoint driver still aborts (pinned); a driver ended by
-  an injected receive error turns Down,
-  counts once, attributes its connections' errors to EndpointDown,
-  leaves the accept loop parked and the UDP side working; dropping the
-  endpoint with the accept loop running releases the socket and reads
-  Released, not Down; a full accept queue counts; the transport (on
-  simulation sockets) reports Disabled with the key off, and Down with
-  its listener still running after a death.
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § QUIC errors, close codes and liveness (`quic/error.rs`, `quic/liveness.rs`, #5940 step e4)
 
 ### WHEN testing transport code
 
@@ -2057,108 +681,24 @@ Streaming path:
 
 ### WHEN implementing fragment reassembly
 
-```
-USE: LockFreeStreamBuffer (AtomicPtr<Bytes> slots, 256-slot chunks
-     allocated on first insert; construction allocates only the chunk table)
-  - contiguous_fragments: AtomicU32 for frontier tracking
-  - Completion is measured in BYTES: received == total_size and every
-    inserted fragment contiguous. Never use a fragment count.
-  - Inserts past total_size are rejected, and so are empty fragments
-    other than #1: older senders leave fragment #1 empty when
-    embedded metadata fills the packet, and those peers can still connect.
-  - A taken slot holds the TAKEN marker: empty to readers, a duplicate to
-    inserts, filled to the frontier.
-  - Lock-free insertion
-  - Ordered delivery to consumer
+- USE `LockFreeStreamBuffer`. Completion is in BYTES (received == `total_size`, contiguous); NEVER a fragment count.
+- Reject inserts past `total_size` and empty fragments other than #1.
+- Three stream types, NEVER mixed (never feed one stream to both reassembly paths): `InboundStream` and `StreamHandle` are transport-internal; above it use only `boundary::IncomingStream`.
+- Match a stream to its connection by `StreamIdentity` (`IncomingStream::is`), never by buffer. `chunks()` has NO inactivity timer, ends after its first Err, and its end does not prove the byte total: count bytes yourself and bring your own inactivity timer (#5445).
+- `pipe_stream` MUST re-chunk (`Rechunk`): every fragment but #1 and the last exactly full, since the receiver refuses empty fragments other than #1 and allots ceil(total / `FRAGMENT_PAYLOAD_SIZE`) + 1 slots.
 
-Three stream types, never mixed:
-  - inbound_stream::InboundStream: the UDP transport's reassembler for its
-    OWN streams (oversized messages, StreamId::next_transport_internal).
-    Transport-internal.
-  - StreamHandle (with StreamRegistry): the UDP transport's handle for
-    caller-named streams (StreamId::next). Transport-internal.
-  - boundary::IncomingStream: what the registry, operations and node see.
-    Above the transport, use only this; it wraps a StreamHandle today.
-Never feed one stream to both reassembly paths.
-
-Above the transport:
-  - Match a stream to the connection that received it by its opaque
-    boundary::StreamIdentity (IncomingStream::is), never by its buffer.
-  - Read a stream incrementally with IncomingStream::chunks(). It has NO
-    inactivity timer (bring your own), ends after its first Err, and its end
-    does not prove the byte total was reached (#5445): count bytes yourself.
-
-WHEN piping a stream onward (pipe_stream):
-  Re-chunk the input (Rechunk in outbound_stream.rs). The receiver gives a
-  stream ceil(total / FRAGMENT_PAYLOAD_SIZE) + 1 slots and refuses empty
-  fragments other than #1, so every fragment but #1 and the last must be
-  exactly full. Fragment #1 is the first chunk as received when it fits (a
-  UDP-received stream keeps its exact boundaries); a longer first chunk is
-  cut to leave room for this hop's metadata, as send_stream does.
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN implementing fragment reassembly
 
 ### WHEN admitting or sending a stream
 
-```
-Stream length limits (streaming.rs):
-  MAX_STREAM_TOTAL_BYTES = MAX_STATE_SIZE + WEBSOCKET_MAX_MESSAGE_SIZE
-                           + envelope margin
-  check_declared_stream_length(): 0 and > MAX_STREAM_TOTAL_BYTES are invalid
+- Every new stream passes `check_declared_stream_length()` (0 and > `MAX_STREAM_TOTAL_BYTES` invalid) and the per-peer `InboundStreamBudget` (shared with a QUIC path to the same peer) BEFORE any state is created from its declared length; admission and charge use the same cost.
+- A refused stream id is remembered (`RefusedStreams`) so later fragments drop uncounted; do not use a forgetting cache; if a refusal cannot be remembered, close the connection. Completed streams are remembered (`completed_inbound_streams`).
+- Release a charge only when ALL reassembly state is gone (via `Weak`), never on a single map removal. Evicting a legacy stream cancels it via `LegacyStreamToken`.
+- Evict idle or older-than-`max_inbound_stream_age(declared)` streams: scales with length, not refreshed by traffic, never a flat constant.
+- Remove a dropped connection's unclaimed operations streams from the orphan registry. Count every refusal/eviction in the `InboundStreamOutcome` list.
+- Sender: `send_stream` / `pipe_stream` return `OutboundStreamInvalidLength` (stream-scoped, NOT transient) for a length the receiver would refuse; no fragment is ever empty.
 
-Receiver: every new stream passes check_declared_stream_length() and the
-per-peer InboundStreamBudget (inbound_budget.rs) BEFORE any state is
-created from its declared length.
-  - Limits: MAX_INBOUND_STREAMS_PER_CONNECTION streams and
-    MAX_INBOUND_STREAM_BYTES_PER_CONNECTION bytes (one maximum-size
-    stream's cost plus headroom for ordinary streams).
-  - A stream's cost is ChargeOverhead::cost(declared): its length, a fixed
-    per-stream amount, and PER_FRAGMENT_OVERHEAD for every fragment number
-    its length allows. Admission (check) and the charge use the same cost.
-  - Both reassembly paths hold fragments as received and assemble once on
-    completion: the memory held is the fragments received.
-  - The bound is per peer: the UDP connection's budget, shared with a QUIC
-    path to the same peer (SharedInboundBudget, keyed by InboundKey).
-    Node-wide fairness is deferred to the transport redesign (exception
-    recorded in bug-prevention-patterns.md;
-    the flat constants are in executor.rs NOT_SUMMED).
-  - A refused stream id is remembered (inbound_budget::RefusedStreams) until
-    the age limit for its length, and its later fragments are dropped
-    without being counted again. Do not use a forgetting cache. If a
-    refusal cannot be remembered, the connection is closed. Refusals do not
-    change ACK or dedup behaviour.
-  - Completed streams are remembered (completed_inbound_streams) so a late
-    retransmission does not start them again.
-  - A charge is released only when ALL reassembly state is gone (observed
-    via Weak: buffer clones for operations streams, the recv_stream task
-    for legacy ones). Do not release on a single map removal.
-  - Evicting a legacy stream cancels it through its LegacyStreamToken;
-    dropping the sender alone is not enough.
-  - Incomplete streams are evicted when idle or older than
-    max_inbound_stream_age(declared), which scales with the length and is
-    not refreshed by traffic; both paths, on the timeout_check tick, before
-    the idle streaming-handle sweep. Never make the age limit a flat
-    constant. "Complete" means all bytes contiguous, not a byte count. Only
-    newly stored bytes refresh idleness.
-  - On connection drop, its unclaimed operations streams are removed from
-    the orphan registry.
-  - Every refusal, eviction and refusal-related close is counted by reason
-    in TRANSPORT_METRICS (cumulative_inbound_stream_outcomes, OTel
-    freenet.transport.inbound_stream_limits) and per period in the
-    transport_snapshot inbound_stream_<label> fields. A new reason is added
-    once, in the InboundStreamOutcome labelled_counters! list; it then needs a
-    snapshot field.
-  - A complete operations stream is retired from streaming_handles and the
-    registry at once, so only its consumers hold the charge.
-  - LockFreeStreamBuffer::insert claims the slot BEFORE reserving bytes, so
-    concurrent duplicates return Ok(false) without touching the reservation;
-    a taken slot holds TAKEN, so fragments at or below the contiguous
-    frontier are duplicates even after a reader has taken them.
-
-Sender: send_stream / pipe_stream return OutboundStreamInvalidLength
-(stream-scoped, NOT transient) for a length the receiver would refuse.
-send_stream does not embed metadata in fragment #1 unless at least one
-payload byte still fits; no fragment is ever empty.
-```
+Mechanism detail: docs/architecture/transport/rules-reference.md § WHEN admitting or sending a stream
 
 ## Testing Checklist
 
@@ -2199,3 +739,4 @@ USE: Async socket operations with timeout
 - Connection lifecycle: `docs/architecture/transport/connection-lifecycle.md`
 - LEDBAT++: `docs/architecture/transport/design/ledbat-plus-plus.md`
 - Bandwidth config: `docs/architecture/transport/configuration/bandwidth-configuration.md`
+- Mechanism detail and history behind these rules: `docs/architecture/transport/rules-reference.md`

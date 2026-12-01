@@ -1,5 +1,6 @@
 //! Tests for the contract executor module.
 
+mod applied_payloads_tests;
 mod conformance_tests;
 mod delegate_notification_tests;
 #[cfg(feature = "wasmtime-backend")]
@@ -17,5 +18,8 @@ mod sampled_probe_tests;
 mod subscriber_limit_tests;
 mod subscriber_stress_tests;
 mod summarize_delta_cache_tests;
+mod update_validates_tests;
+#[cfg(feature = "wasmtime-backend")]
+mod update_validates_wasm_tests;
 #[cfg(feature = "wasmtime-backend")]
 mod wasm_conformance_tests;

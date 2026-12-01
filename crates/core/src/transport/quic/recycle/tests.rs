@@ -1,4 +1,4 @@
-//! Tests for [`super::AckWatch`], [`super::AckCounting`] and the recycle
+//! Tests for [`super::AckWatch`], [`super::CappedCubic`] and the recycle
 //! constants. The guards on a live path are tested in `path::tests`.
 
 use super::*;
@@ -10,12 +10,22 @@ const NO_CAP: CapHoldReading = CapHoldReading {
     holds: 0,
     held_now: false,
     validity: Duration::ZERO,
+    longest_wait: Duration::ZERO,
 };
 
 /// The ticks of the window (`window / tick`), and the tick a window
 /// started at tick `start` closes at.
 fn closes_at(start: u64) -> u64 {
     start + ACK_WATCH_WINDOW.as_secs() / ACK_WATCH_TICK.as_secs()
+}
+
+/// The tick at which the dark-path rule closes a spell that started at
+/// tick `start`, with a send every tick and no round trip known, as a
+/// literal: the window (10 s, 5 ticks) ends at `start + 5`, the first
+/// post-window send is seen at `start + 6`, the second round at `start + 7`,
+/// and its grace (one tick, the least) ends at `start + 8`.
+fn dark_closes_at(start: u64) -> u64 {
+    start + 8
 }
 
 /// What one sample reads, in the units `AckSample::synthetic` takes.
@@ -34,6 +44,21 @@ struct Reading {
     cap_holds: u64,
     cap_held_now: bool,
     cap_validity: Duration,
+    /// The credit watch's readings ([`Reading::credit`]).
+    credit: Credit,
+    /// quinn's smoothed round trip ([`Reading::rtt`]); zero if unknown.
+    rtt: Duration,
+}
+
+/// What the credit watch reads ([`CreditWatch`]), all 0 unless a test sets
+/// them.
+#[derive(Clone, Copy, Default)]
+struct Credit {
+    acked_bytes: u64,
+    congestion_limited_batches: u64,
+    blocked: u64,
+    stream_frames: u64,
+    writers: usize,
 }
 
 const fn reading(acked: u64, outstanding: u64, sent: u64, received: u64) -> Reading {
@@ -43,9 +68,17 @@ const fn reading(acked: u64, outstanding: u64, sent: u64, received: u64) -> Read
         cap_holds: 0,
         cap_held_now: false,
         cap_validity: Duration::from_secs(3600),
+        credit: Credit {
+            acked_bytes: 0,
+            congestion_limited_batches: 0,
+            blocked: 0,
+            stream_frames: 0,
+            writers: 0,
+        },
         outstanding,
         sent,
         received,
+        rtt: Duration::ZERO,
     }
 }
 
@@ -82,6 +115,16 @@ impl Reading {
         }
     }
 
+    /// The same reading with these credit-watch readings.
+    const fn credit(self, credit: Credit) -> Self {
+        Self { credit, ..self }
+    }
+
+    /// The same reading with quinn's smoothed round trip at `rtt`.
+    const fn rtt(self, rtt: Duration) -> Self {
+        Self { rtt, ..self }
+    }
+
     /// The same reading with no transmit held now.
     const fn released(self) -> Self {
         Self {
@@ -93,7 +136,12 @@ impl Reading {
 
 /// Feed a watch one sample per `ACK_WATCH_TICK`, from tick 1 to `ticks`
 /// (tick 0 is the first sample); the first tick at which it said close.
-fn run(ticks: u64, mut at: impl FnMut(u64) -> Reading) -> Option<u64> {
+fn run(ticks: u64, at: impl FnMut(u64) -> Reading) -> Option<u64> {
+    run_why(ticks, at).map(|(tick, _)| tick)
+}
+
+/// [`run`], with why the watch said close.
+fn run_why(ticks: u64, mut at: impl FnMut(u64) -> Reading) -> Option<(u64, Stall)> {
     let record = Arc::default();
     let sample = |r: Reading| {
         AckSample::synthetic(
@@ -107,11 +155,360 @@ fn run(ticks: u64, mut at: impl FnMut(u64) -> Reading) -> Option<u64> {
                 holds: r.cap_holds,
                 held_now: r.cap_held_now,
                 validity: r.cap_validity,
+                longest_wait: Duration::ZERO,
+            },
+        )
+        .with_credit(
+            r.credit.acked_bytes,
+            r.credit.congestion_limited_batches,
+            r.credit.blocked,
+            r.credit.stream_frames,
+            r.credit.writers,
+        )
+        .with_rtt(r.rtt)
+    };
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(at(0)), false);
+    (1..=ticks).find_map(|tick| {
+        watch
+            .observe(tick * ACK_WATCH_TICK.as_secs() * SEC, sample(at(tick)))
+            .then(|| (tick, watch.stall().expect("a reason")))
+    })
+}
+
+/// [`run_why`] on a watch observing for `quic_dark_episode_<label>`, on a path
+/// that carries data or not; also the dark-episode counts once the watch is
+/// dropped (`DARK_EPISODE_LABELS` order).
+fn run_observed(
+    ticks: u64,
+    carries_data: bool,
+    at: impl FnMut(u64) -> Reading,
+) -> (Option<(u64, Stall)>, Vec<u64>) {
+    let (closed, snapshot) = run_observed_snapshot(ticks, carries_data, at);
+    (closed, snapshot.dark_episodes)
+}
+
+/// [`run_observed`], with the whole snapshot of the node's QUIC data counts.
+fn run_observed_snapshot(
+    ticks: u64,
+    carries_data: bool,
+    at: impl FnMut(u64) -> Reading,
+) -> (
+    Option<(u64, Stall)>,
+    crate::transport::metrics::QuicDataSnapshot,
+) {
+    run_observed_snapshot_with(ticks, carries_data, false, at)
+}
+
+/// [`run_observed_snapshot`] on a path that has a UDP session to fall back to,
+/// or not (the `udp_fallback` of `AckWatch::new`).
+fn run_observed_snapshot_with(
+    ticks: u64,
+    carries_data: bool,
+    udp_fallback: bool,
+    mut at: impl FnMut(u64) -> Reading,
+) -> (
+    Option<(u64, Stall)>,
+    crate::transport::metrics::QuicDataSnapshot,
+) {
+    let counters: &'static crate::transport::metrics::QuicDataCounters =
+        Box::leak(Box::new(crate::transport::metrics::QuicDataCounters::new()));
+    let record = Arc::default();
+    let sample = |r: Reading| {
+        AckSample::synthetic(
+            &record,
+            r.acked,
+            r.batches,
+            r.outstanding,
+            r.sent,
+            r.received,
+            CapHoldReading {
+                holds: r.cap_holds,
+                held_now: r.cap_held_now,
+                validity: r.cap_validity,
+                longest_wait: Duration::ZERO,
             },
         )
     };
-    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(at(0)));
-    (1..=ticks).find(|tick| watch.observe(tick * ACK_WATCH_TICK.as_secs() * SEC, sample(at(*tick))))
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(carries_data));
+    let mut watch =
+        AckWatch::new(ACK_WATCH_WINDOW, sample(at(0)), udp_fallback).observing(flag, counters);
+    let closed = (1..=ticks).find_map(|tick| {
+        watch
+            .observe(tick * ACK_WATCH_TICK.as_secs() * SEC, sample(at(tick)))
+            .then(|| (tick, watch.stall().expect("a reason")))
+    });
+    drop(watch);
+    (closed, counters.snapshot(true))
+}
+
+/// A dark episode on a path that carries data is counted in the carried
+/// family as well, by the same decision; one on a path that carries none is
+/// not. Both a closed episode and one that recovered.
+#[test]
+fn a_dark_episode_on_a_data_path_is_also_counted_as_carried() {
+    let spell = |t: u64| reading(5, 1200, 10 + t.min(15), 100 + t.saturating_sub(15));
+    let (_, shadow) = run_observed_snapshot(40, false, spell);
+    assert_eq!(shadow.dark_episodes, vec![0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(shadow.carried_dark_episodes, vec![0; 8]);
+    let (_, data) = run_observed_snapshot(40, true, spell);
+    assert_eq!(data.dark_episodes, vec![0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(data.carried_dark_episodes, data.dark_episodes);
+    let short = |t: u64| reading(5, 1200, 10 + t.min(2), 100 + t.saturating_sub(2));
+    let (_, data) = run_observed_snapshot(10, true, short);
+    assert_eq!(data.carried_dark_episodes, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+/// A dark spell of 30 s (sends from tick 1, the peer heard from again at tick
+/// 16) on a path that carries no data is not closed and is counted to its end:
+/// 30 s, in `recovered_lt_120s`. On a path that carries data (and, as a watch
+/// built with `udp_fallback` false is, has no UDP session) the dark-path rule
+/// closes it at the window, counted `closed_at_window`.
+#[test]
+fn a_path_without_data_counts_a_dark_spell_to_its_end() {
+    let spell = |t: u64| reading(5, 1200, 10 + t.min(15), 100 + t.saturating_sub(15));
+    let (closed, counts) = run_observed(40, false, spell);
+    assert_eq!(closed, None, "a path that carries no data is not closed");
+    assert_eq!(counts, vec![0, 0, 0, 1, 0, 0, 0, 0]);
+    let (closed, counts) = run_observed(40, true, spell);
+    assert_eq!(closed, Some((dark_closes_at(1), Stall::Dark)));
+    assert_eq!(counts, vec![0, 0, 0, 0, 0, 0, 0, 1]);
+}
+
+/// On a data path with a UDP session the dark rule does not close
+/// (`DARK_CLOSES_WITH_UDP`): a spell that stays dark for 150 s (past quinn's
+/// 120 s idle timeout, which ends such a path in production) is never closed,
+/// is counted once as a would-close, and runs to its end, `unrecovered`. The
+/// same spell on a path with no UDP session (a native path) still closes at
+/// the window.
+#[test]
+fn a_data_path_with_udp_is_not_closed_dark_and_counts_the_close_once() {
+    let dark = |t: u64| reading(5, 1200, 10 + t, 100);
+    let ticks = 150 / ACK_WATCH_TICK.as_secs();
+    let (closed, snap) = run_observed_snapshot_with(ticks, true, true, dark);
+    assert_eq!(
+        closed, None,
+        "a path with UDP is not closed by the dark rule"
+    );
+    assert_eq!(snap.stall_would_close[Stall::Dark.index()], 1);
+    assert_eq!(snap.stall_closes[Stall::Dark.index()], 0);
+    assert_eq!(snap.carried_dark_episodes, vec![0, 0, 0, 0, 0, 1, 0, 0]);
+    let (closed, snap) = run_observed_snapshot_with(ticks, true, false, dark);
+    assert_eq!(closed, Some((dark_closes_at(1), Stall::Dark)));
+    assert_eq!(snap.stall_would_close[Stall::Dark.index()], 0);
+}
+
+/// The watch publishes whether the dark rule would have closed the path in the
+/// episode in progress, for the stall close (`route`): on a path with a UDP
+/// session, set at the sample the rule would have closed at
+/// (`dark_closes_at`), kept while the episode lasts, cleared when the peer is
+/// heard again. A path whose peer keeps sending (a one-way break: only this
+/// side's packets are lost) never sets it, so the stall close stays available
+/// there.
+#[test]
+fn the_watch_publishes_that_the_dark_rule_would_have_closed() {
+    let record = Arc::default();
+    let sample = |r: Reading| {
+        AckSample::synthetic(
+            &record,
+            r.acked,
+            r.batches,
+            r.outstanding,
+            r.sent,
+            r.received,
+            NO_CAP,
+        )
+    };
+    let run = |at: &dyn Fn(u64) -> Reading, ticks: u64| {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut watch =
+            AckWatch::new(ACK_WATCH_WINDOW, sample(at(0)), true).publishing_dark(flag.clone());
+        (1..=ticks)
+            .map(|tick| {
+                let closed = watch.observe(tick * ACK_WATCH_TICK.as_secs() * SEC, sample(at(tick)));
+                assert!(!closed, "a path with UDP is not closed dark");
+                let published = flag.load(std::sync::atomic::Ordering::Acquire);
+                assert_eq!(published, watch.would_have_closed_dark());
+                published
+            })
+            .collect::<Vec<_>>()
+    };
+    // Sends at ticks 1-20, the peer heard again at tick 21.
+    let dark = |t: u64| reading(5, 1200, 10 + t.min(20), 100 + t.saturating_sub(20));
+    let seen = run(&dark, 23);
+    let expected: Vec<bool> = (1..=23u64)
+        .map(|t| t >= dark_closes_at(1) && t <= 20)
+        .collect();
+    assert_eq!(seen, expected);
+    // This side's sends go unanswered, the peer keeps sending.
+    let one_way = |t: u64| reading(5, 1200, 10 + t, 100 + t);
+    assert!(run(&one_way, 4).iter().all(|set| !set));
+}
+
+/// The watch publishes the last sample of a dark episode that has lasted at
+/// least the window (10 s), on the caller's clock, for the strike check
+/// (`path::StrikeCheck`): from the sample the episode reaches the window to
+/// the sample that ends it (the peer heard again at tick 21); nothing for a
+/// spell shorter than the window, or while the peer keeps sending.
+#[test]
+fn the_watch_publishes_the_last_sample_of_a_long_dark_episode() {
+    let record = Arc::default();
+    let sample = |r: Reading| {
+        AckSample::synthetic(
+            &record,
+            r.acked,
+            r.batches,
+            r.outstanding,
+            r.sent,
+            r.received,
+            NO_CAP,
+        )
+    };
+    let run = |at: &dyn Fn(u64) -> Reading, ticks: u64| {
+        let published = Arc::new(AtomicU64::new(0));
+        let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(at(0)), true)
+            .publishing_long_dark(published.clone());
+        (1..=ticks)
+            .map(|tick| {
+                watch.observe(tick * ACK_WATCH_TICK.as_secs() * SEC, sample(at(tick)));
+                published.load(Ordering::Acquire) / SEC
+            })
+            .collect::<Vec<_>>()
+    };
+    // Sends at ticks 1-20 (from 2 s), the peer heard again at tick 21: the
+    // episode starts at tick 1 and reaches 10 s at tick 6 (12 s).
+    let dark = |t: u64| reading(5, 1200, 10 + t.min(20), 100 + t.saturating_sub(20));
+    let expected: Vec<u64> = (1..=23u64)
+        .map(|t| match t {
+            ..=5 => 0,
+            6..=21 => 2 * t,
+            _ => 42,
+        })
+        .collect();
+    assert_eq!(run(&dark, 23), expected);
+    // A 6 s spell: never long.
+    let brief = |t: u64| reading(5, 1200, 10 + t.min(3), 100 + t.saturating_sub(3));
+    assert!(run(&brief, 8).iter().all(|at| *at == 0));
+    // This side's sends unanswered while the peer keeps sending: not dark.
+    let heard = |t: u64| reading(5, 1200, 10 + t, 100 + t);
+    assert!(run(&heard, 4).iter().all(|at| *at == 0));
+}
+
+/// On a data path with a UDP session, an outage of 90 s (sends from tick 1,
+/// the peer heard again at tick 46), longer than the dark rule's close, is
+/// survived: counted once as a would-close and then as recovered in under
+/// 120 s. A second dark episode later counts its own would-close.
+#[test]
+fn a_data_path_with_udp_survives_a_long_outage_and_counts_each_episode() {
+    let spell = |t: u64| reading(5, 1200, 10 + t.min(45), 100 + t.saturating_sub(45));
+    let (closed, snap) = run_observed_snapshot_with(60, true, true, spell);
+    assert_eq!(closed, None);
+    assert_eq!(snap.stall_would_close[Stall::Dark.index()], 1);
+    assert_eq!(snap.carried_dark_episodes, vec![0, 0, 0, 1, 0, 0, 0, 0]);
+    // Two spells of 90 s, heard from between them.
+    let twice = |t: u64| {
+        if t <= 46 {
+            reading(5, 1200, 10 + t.min(45), 100 + t.saturating_sub(45))
+        } else {
+            let u = t - 46;
+            reading(5, 1200, 56 + u.min(45), 101 + u.saturating_sub(45))
+        }
+    };
+    let (closed, snap) = run_observed_snapshot_with(100, true, true, twice);
+    assert_eq!(closed, None);
+    assert_eq!(snap.stall_would_close[Stall::Dark.index()], 2);
+}
+
+/// Short spells land in the short buckets (4 s and 8 s, read at the ticks),
+/// and one still going when the watch ends is `unrecovered`.
+#[test]
+fn dark_spells_are_counted_by_how_long_they_lasted() {
+    // Sends at ticks 1-2, heard from again at tick 3: 4 s.
+    let (_, counts) = run_observed(10, false, |t| {
+        reading(5, 1200, 10 + t.min(2), 100 + t.saturating_sub(2))
+    });
+    assert_eq!(counts, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+    // Sends at ticks 1-4, heard from again at tick 5: 8 s.
+    let (_, counts) = run_observed(10, false, |t| {
+        reading(5, 1200, 10 + t.min(4), 100 + t.saturating_sub(4))
+    });
+    assert_eq!(counts, vec![0, 1, 0, 0, 0, 0, 0, 0]);
+    // Dark to the end of the watch.
+    let (closed, counts) = run_observed(30, false, |t| reading(5, 1200, 10 + t, 100));
+    assert_eq!(closed, None);
+    assert_eq!(counts, vec![0, 0, 0, 0, 0, 1, 0, 0]);
+}
+
+/// A dark spell that the egress cap interrupts (it holds this side's sends
+/// from tick 3) ends there, counted `cap_held`: whether the peer is dark can
+/// no longer be told, and the episode is not dropped uncounted.
+#[test]
+fn a_dark_spell_ended_by_a_cap_hold_is_counted_cap_held() {
+    let (closed, counts) = run_observed(10, false, |t| {
+        let reading = reading(5, 1200, 10 + t, 100);
+        if t >= 3 {
+            reading.cap_held(t - 2)
+        } else {
+            reading
+        }
+    });
+    assert_eq!(closed, None);
+    assert_eq!(counts, vec![0, 0, 0, 0, 0, 0, 1, 0]);
+}
+
+/// Feed a watch the readings `at(i)` taken at `times[i]` seconds; the first
+/// index at which it said close, and why.
+fn run_at(times: &[u64], mut at: impl FnMut(usize) -> Reading) -> Option<(usize, Stall)> {
+    let record = Arc::default();
+    let sample = |r: Reading| {
+        AckSample::synthetic(
+            &record,
+            r.acked,
+            r.batches,
+            r.outstanding,
+            r.sent,
+            r.received,
+            NO_CAP,
+        )
+    };
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(at(0)), false);
+    (1..times.len()).find_map(|i| {
+        watch
+            .observe(times[i] * SEC, sample(at(i)))
+            .then(|| (i, watch.stall().expect("a reason")))
+    })
+}
+
+/// This side's runtime stalls for 30 s between two samples (a late tick, or
+/// a suspended host) while a send is outstanding on a live path: the late
+/// sample counts as one tick, so the path is not closed as dark, and the
+/// peer's acknowledgement at the next sample ends the spell. A path that
+/// stays dark after the stall still closes, a window of samples later.
+#[test]
+fn a_stall_of_this_sides_runtime_does_not_close_the_path() {
+    // Samples every 2 s, then one 30 s late, then every 2 s again.
+    let times: Vec<u64> = (0..=3)
+        .map(|i| 2 * i)
+        .chain((0..=20).map(|i| 36 + 2 * i))
+        .collect();
+    // Sends at every sample from index 1, acknowledged at index 8 (42 s,
+    // 16 s on the watch's clock). Read on the raw clock, the window would be
+    // over at the first sample after the stall, the two post-window rounds
+    // seen at indexes 5 and 6, and the path closed at index 7, before the
+    // acknowledgement.
+    let recovered = run_at(&times, |i| {
+        if i >= 8 {
+            reading(6, 0, 18, 100 + i as u64)
+        } else {
+            reading(5, 1200, 10 + i as u64, 100)
+        }
+    });
+    assert_eq!(recovered, None, "a stall of our own is not darkness");
+    // Dark from index 1 to the end: the stall counts as one tick (index 4 is
+    // 8 s on the watch's clock), so the window ends at index 6 (12 s), the
+    // post-window rounds are seen at indexes 7 and 8, and the close comes at
+    // index 9, not at the first samples after the stall.
+    let dark = run_at(&times, |i| reading(5, 1200, 10 + i as u64, 100));
+    assert_eq!(dark, Some((9, Stall::Dark)));
 }
 
 /// A send at tick 1, never acknowledged, while the peer sends every tick:
@@ -135,6 +532,54 @@ fn packets_left_outstanding_by_an_acknowledgement_close_after_the_window() {
     assert_eq!(closed, Some(closes_at(3)));
 }
 
+/// quinn's probe backoff on an 800 ms path whose peer only acknowledges:
+/// after the last acknowledgement this side sends only at its probes (here
+/// at 2, 6, 14 and 30 s: ticks 1, 3, 7 and 15), and nothing comes back until
+/// a probe is answered. The path is dark past the window (tick 6). The
+/// probe at 14 s is the first round sent after the window; whether it met
+/// an outage or was lost to tail losses (15%: a lost probe pair, or the
+/// peer's acknowledgement of it), one round is not enough to close. The
+/// second round, at 30 s, is answered at 32 s, inside its grace (three round
+/// trips, 2.4 s): not closed. Answered at 14 s's round instead (16 s): not
+/// closed either. Never answered: closed at the first sample past the
+/// second round's grace, 34 s (tick 17).
+#[test]
+fn a_dark_spell_survives_a_lost_post_window_probe_round() {
+    let rtt = Duration::from_millis(800);
+    let sent = |t: u64| {
+        10 + u64::from(t >= 1) + u64::from(t >= 3) + u64::from(t >= 7) + u64::from(t >= 15)
+    };
+    let watch = |answered_at: Option<u64>| {
+        let record = Arc::default();
+        let sample = |t: u64| {
+            let (acked, outstanding, received) = if answered_at.is_some_and(|at| t >= at) {
+                (6, 0, 101)
+            } else {
+                (5, 1200, 100)
+            };
+            AckSample::synthetic(
+                &record,
+                acked,
+                acked,
+                outstanding,
+                sent(t),
+                received,
+                NO_CAP,
+            )
+            .with_rtt(rtt)
+        };
+        let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), false);
+        (1..=40u64).find_map(|t| {
+            watch
+                .observe(t * 2 * SEC, sample(t))
+                .then(|| (t, watch.stall().expect("a reason")))
+        })
+    };
+    assert_eq!(watch(Some(16)), None, "the second round answered");
+    assert_eq!(watch(Some(8)), None, "the first round answered");
+    assert_eq!(watch(None), Some((17, Stall::Dark)));
+}
+
 /// An acknowledgement that leaves nothing outstanding, with nothing sent
 /// after it: no window, however long the peer sends.
 #[test]
@@ -146,11 +591,16 @@ fn an_acknowledgement_of_everything_starts_no_window() {
     assert_eq!(closed, None);
 }
 
-/// The peer silent throughout: never closed (quinn's idle timeout ends
-/// that connection).
+/// The peer silent throughout while this side keeps sending and nothing is
+/// acknowledged: a dark path, closed once a send made after the window has
+/// gone unanswered for its grace ([`dark_closes_at`]), without waiting for
+/// quinn's idle timeout.
 #[test]
-fn a_silent_peer_is_left_to_the_idle_timeout() {
-    assert_eq!(run(100, |t| reading(5, 1200, 10 + t, 100)), None);
+fn a_silent_peer_with_sends_outstanding_is_a_dark_path() {
+    assert_eq!(
+        run_why(100, |t| reading(5, 1200, 10 + t, 100)),
+        Some((dark_closes_at(1), Stall::Dark))
+    );
 }
 
 /// One sample with nothing from the peer inside the window does not end it
@@ -165,8 +615,9 @@ fn two_samples_in_a_row_with_nothing_from_the_peer_end_the_window() {
     });
     assert_eq!(closed, Some(closes_at(1)));
     // Nothing from the peer at ticks 4 and 5: the window ends at 5, and
-    // the send at tick 6 starts the next one.
-    let closed = run(100, |t| {
+    // the send at tick 6 starts the next one. The dark-path window those two
+    // silent samples start ends when the peer is heard again.
+    let closed = run_why(100, |t| {
         let received = match t {
             0..=3 => 100 + t,
             4 | 5 => 103,
@@ -174,7 +625,7 @@ fn two_samples_in_a_row_with_nothing_from_the_peer_end_the_window() {
         };
         reading(5, 0, 10 + t, received)
     });
-    assert_eq!(closed, Some(closes_at(6)));
+    assert_eq!(closed, Some((closes_at(6), Stall::NotAcknowledging)));
 }
 
 /// Review finding (second round): a window started by an acknowledgement
@@ -271,21 +722,25 @@ fn a_hold_past_its_validity_no_longer_pauses_the_watch() {
     assert_eq!(closed, Some(closes_at(5)));
 }
 
-/// Recovery from an outage in both directions. Before it, sends with
-/// nothing from the peer (probes); after it, packets still outstanding but
-/// nothing new sent and nothing acknowledged (the probe timer is backed
-/// off), while the peer sends every tick: no window. The probe at tick 30
-/// is acknowledged at tick 31: still no close.
+/// An outage in both directions longer than the window, with this side's
+/// probes unacknowledged, is a dark path: closed a window after the first
+/// probe. One shorter than the window is not: after it, packets still
+/// outstanding but nothing new sent and nothing acknowledged (the probe
+/// timer is backed off), while the peer sends every tick, start no window,
+/// and the probe at tick 30 is acknowledged at tick 31.
 #[test]
-fn recovery_from_an_outage_in_both_directions_does_not_close() {
+fn only_an_outage_longer_than_the_window_closes() {
+    let long = run_why(200, |t| reading(5, 1200, 10 + t.min(15), 100));
+    assert_eq!(long, Some((dark_closes_at(1), Stall::Dark)));
     let closed = run(200, |t| match t {
-        // The outage: probes, nothing from the peer.
-        0..=15 => reading(5, 1200, 10 + t, 100),
+        // The outage, shorter than the window: probes, nothing from the
+        // peer.
+        0..=3 => reading(5, 1200, 10 + t, 100),
         // Recovered: the peer sends every tick, nothing of ours moves.
-        16..=29 => reading(5, 1200, 25, 100 + t),
+        4..=29 => reading(5, 1200, 13, 100 + t),
         // The backed-off probe, then its acknowledgement.
-        30 => reading(5, 1200, 26, 100 + t),
-        _ => reading(6, 0, 26, 100 + t),
+        30 => reading(5, 1200, 14, 100 + t),
+        _ => reading(6, 0, 14, 100 + t),
     });
     assert_eq!(closed, None);
 }
@@ -344,7 +799,7 @@ fn a_new_controller_restarts_the_window() {
     let first: Arc<Mutex<AckState>> = Arc::default();
     let second: Arc<Mutex<AckState>> = Arc::default();
     let s = |record, sent, received| AckSample::synthetic(record, 0, 0, 0, sent, received, NO_CAP);
-    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, s(&first, 0, 0));
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, s(&first, 0, 0), false);
     assert!(!watch.observe(2 * SEC, s(&first, 1, 1)));
     assert!(!watch.observe(4 * SEC, s(&second, 2, 2)));
     assert!(!watch.observe(6 * SEC, s(&second, 3, 3)));
@@ -379,6 +834,36 @@ fn the_production_values_are_pinned() {
     assert_eq!(ACK_WATCH_WINDOW, Duration::from_secs(10));
     assert_eq!(ACK_WATCH_TICK, Duration::from_secs(2));
     assert!(ACK_WATCH_WINDOW > 2 * ACK_WATCH_TICK);
+    // The liveness rules' values, as literals: the tests that take their
+    // windows from these constants stay green if one changes, so the change
+    // must show up here.
+    assert_eq!(DARK_GRACE_MAX, Duration::from_secs(10));
+    assert_eq!(FLOOR_RATE_BYTES_PER_SEC, 32 * 1024);
+    assert_eq!(CREDIT_LIMITED_MIN, Duration::from_secs(4));
+    assert_eq!(CREDIT_FLOOR_RTT_MAX, Duration::from_secs(4));
+    assert_eq!(credit_floor_rate(Duration::from_secs(4)), 16 * 1024);
+    assert_eq!(STREAM_CREDIT_WINDOW, Duration::from_secs(60));
+    assert_eq!(STREAM_CREDIT_FREED, 9);
+    assert_eq!(ACK_WAIT_EXPIRY_LIMIT, 3);
+    assert_eq!(DARK_CLOSE_MAX, Duration::from_secs(75));
+    assert!(dark_close_bound(Duration::from_millis(800)) <= DARK_CLOSE_MAX);
+    assert_eq!(ACK_WAIT_EXPIRY_WINDOW, Duration::from_secs(30 * 60));
+    assert_eq!(super::super::path::SHORT_ACK_WAIT, Duration::from_secs(150));
+    const { assert!(!DARK_CLOSES_WITH_UDP) };
+    assert_eq!(UDP_PATH_DARK_END_MAX, Duration::from_secs(120));
+    // The bound is quinn's idle timeout in production.
+    assert_eq!(
+        crate::simulation::TimeSource::connection_idle_timeout(&crate::simulation::RealTime::new()),
+        UDP_PATH_DARK_END_MAX
+    );
+    assert_eq!(
+        crate::transport::peer_connection::streaming::MIN_INBOUND_STREAM_RATE_BYTES_PER_SEC,
+        32 * 1024
+    );
+    assert_eq!(
+        super::super::path::inbound::STREAM_AGE_LIMIT,
+        Duration::from_secs(2 * 60 * 60)
+    );
     assert_eq!(
         super::super::path::QuicPathLimits::DEFAULT.max_send_aborts,
         SEND_ABORT_LIMIT
@@ -510,8 +995,8 @@ impl Controller for Recorder {
     }
 }
 
-/// `outer` (a [`Recorder`] around an [`AckCounting`] around a [`Recorder`]
-/// around Cubic) and its two logs, and the `AckCounting`'s record.
+/// `outer` (a [`Recorder`] around an [`CappedCubic`] around a [`Recorder`]
+/// around Cubic) and its two logs, and the `CappedCubic`'s record.
 struct Stack {
     outer: Box<dyn Controller>,
     outer_log: Arc<Mutex<Vec<Call>>>,
@@ -523,7 +1008,11 @@ impl Stack {
         let outer_log = Arc::default();
         let inner_log = Arc::default();
         let cubic = Arc::new(quinn::congestion::CubicConfig::default()).build(now, 1200);
-        let counting = Box::new(AckCounting::new(Recorder::wrap(&inner_log, cubic)));
+        let counting = Box::new(CappedCubic::new(
+            Recorder::wrap(&inner_log, cubic),
+            QuicRateLimit::default(),
+            1200,
+        ));
         Self {
             outer: Recorder::wrap(&outer_log, counting),
             outer_log,
@@ -531,8 +1020,8 @@ impl Stack {
         }
     }
 
-    /// Every call reached `inner` exactly as it reached the `AckCounting`.
-    /// `clone_box` is not compared: the `AckCounting` clones its inner too.
+    /// Every call reached `inner` exactly as it reached the `CappedCubic`.
+    /// `clone_box` is not compared: the `CappedCubic` clones its inner too.
     fn assert_forwarded(&self) {
         let calls = |log: &Arc<Mutex<Vec<Call>>>| -> Vec<Call> {
             log.lock()
@@ -547,7 +1036,7 @@ impl Stack {
     }
 }
 
-/// The `AckCounting` record inside a controller built by [`Stack`].
+/// The `CappedCubic` record inside a controller built by [`Stack`].
 fn record_of(outer: &dyn Controller) -> Arc<Mutex<AckState>> {
     let recorder = outer
         .clone_box()
@@ -557,12 +1046,12 @@ fn record_of(outer: &dyn Controller) -> Arc<Mutex<AckState>> {
     recorder
         .inner
         .into_any()
-        .downcast::<AckCounting>()
-        .expect("the AckCounting")
+        .downcast::<CappedCubic>()
+        .expect("the CappedCubic")
         .state
 }
 
-/// Every method an `AckCounting` gets is forwarded to its inner controller
+/// Every method an `CappedCubic` gets is forwarded to its inner controller
 /// once, with the same arguments, and returns what the inner returns; a
 /// clone shares the record. (`on_ack` needs quinn's `RttEstimator`, which
 /// only quinn builds: see the next test.)
@@ -579,6 +1068,8 @@ fn ack_counting_forwards_every_call_unchanged() {
     let window = c.window();
     let metrics = c.metrics();
     let initial = c.initial_window();
+    // The stack here wraps quinn's default Cubic, not the node's factory, so
+    // this checks forwarding, not the initial window the node uses.
     let reference = Arc::new(quinn::congestion::CubicConfig::default()).build(now, 1200);
     assert_eq!(initial, reference.initial_window());
     assert!(window > 0 && metrics.congestion_window == window);
@@ -592,6 +1083,8 @@ fn ack_counting_forwards_every_call_unchanged() {
             batches: 1,
             in_flight_after_acks: 2400,
             lost_since_acks: 1200,
+            last_batch_app_limited: true,
+            ..AckState::default()
         }
     );
     assert_eq!(record.lock().outstanding_after_acks(), 1200);
@@ -617,10 +1110,11 @@ fn ack_counting_forwards_quinns_calls_and_counts_each_ack() {
         fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
             let mut cubic = quinn::congestion::CubicConfig::default();
             cubic.initial_window(1 << 30);
-            let counting = Box::new(AckCounting::new(Recorder::wrap(
-                &self.inner_log,
-                Arc::new(cubic).build(now, mtu),
-            )));
+            let counting = Box::new(CappedCubic::new(
+                Recorder::wrap(&self.inner_log, Arc::new(cubic).build(now, mtu)),
+                QuicRateLimit::default(),
+                mtu,
+            ));
             Recorder::wrap(&self.outer_log, counting)
         }
     }
@@ -792,14 +1286,16 @@ fn quinn_proto_from_metadata(manifest: &str) -> Result<std::path::PathBuf, Strin
 fn quinn_proto_from_registry() -> Result<std::path::PathBuf, String> {
     let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
         .map_err(|error| format!("read Cargo.lock: {error}"))?;
-    let marker = "name = \"quinn-proto\"\nversion = \"";
+    let marker = "name = \"freenet-quinn-proto\"\nversion = \"";
     let mut versions = lock.match_indices(marker).map(|(at, _)| {
         let rest = &lock[at + marker.len()..];
         rest[..rest.find('"').unwrap_or(0)].to_string()
     });
-    let version = versions.next().ok_or("quinn-proto is not in Cargo.lock")?;
+    let version = versions
+        .next()
+        .ok_or("freenet-quinn-proto is not in Cargo.lock")?;
     if versions.next().is_some() {
-        return Err("Cargo.lock holds more than one quinn-proto".to_string());
+        return Err("Cargo.lock holds more than one freenet-quinn-proto".to_string());
     }
     let cargo_home = std::env::var("CARGO_HOME")
         .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.cargo")))
@@ -811,13 +1307,18 @@ fn quinn_proto_from_registry() -> Result<std::path::PathBuf, String> {
         .map(|index| {
             index
                 .path()
-                .join(format!("quinn-proto-{version}/src/congestion.rs"))
+                .join(format!("freenet-quinn-proto-{version}/src/congestion.rs"))
         })
         .find(|path| path.is_file())
-        .ok_or_else(|| format!("quinn-proto {version} is not under {}", registry.display()))
+        .ok_or_else(|| {
+            format!(
+                "freenet-quinn-proto {version} is not under {}",
+                registry.display()
+            )
+        })
 }
 
-/// Pin: `impl Controller for AckCounting` implements every method of the
+/// Pin: `impl Controller for CappedCubic` implements every method of the
 /// linked quinn-proto's `Controller` trait. A method quinn adds with a
 /// default body would otherwise run quinn's default instead of reaching
 /// Cubic (and, for an acknowledgement method, the record), and nothing else
@@ -829,8 +1330,903 @@ fn ack_counting_implements_every_controller_method() {
     let trait_methods = fn_names_in_block(&quinn, "pub trait Controller");
     let ours = fn_names_in_block(
         include_str!("../recycle.rs"),
-        "impl Controller for AckCounting",
+        "impl Controller for CappedCubic",
     );
     assert!(trait_methods.len() >= 10, "{trait_methods:?}");
     assert_eq!(ours, trait_methods);
+}
+
+/// Pin: each timed tick of a path's report passes the path's smoothed RTT, the
+/// bytes it sent since the last report, the milliseconds since it and whether
+/// it carries data to the
+/// per-path gauges (`quic_srtt_<bucket>`, `quic_tx_bps_<bucket>`), and the final
+/// report, which has no clock, does not. Deleting the call, or passing another
+/// RTT, leaves every unit test of the gauges green while the fleet reads 0.
+#[test]
+fn a_timed_report_feeds_the_per_path_gauges() {
+    let code: String = include_str!("../recycle.rs")
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let start = code
+        .find("fn report(&mut self, now: Option<u64>)")
+        .expect("PathReport::report not found");
+    let (body, _) = code[start..]
+        .split_once("\n    }\n")
+        .expect("could not locate the end of PathReport::report");
+    let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        body.contains("iflet Some(now)=now{".replace(' ', "").as_str())
+            && body.contains("tick_ms=Some(ms);"),
+        "the timed tick must record the milliseconds it covers"
+    );
+    assert!(
+        body.contains(
+            "iflet Some(ms)=tick_ms{self.node.record_path_rates(&mutself.window,stats.path.rtt,sent,ms,carrying);}"
+                .replace(' ', "")
+                .as_str()
+        ),
+        "a timed report must pass the path's rtt, sent bytes and ms to record_path_rates"
+    );
+}
+
+/// Each report is the change since the last one, sent and received kept apart,
+/// and the next is taken from the state it hands back; a count that went down
+/// reports 0.
+#[test]
+fn udp_bytes_report_the_change_since_the_last_report() {
+    let at = |sent, received| UdpBytes { sent, received };
+    let start = at(10, 20);
+    let (next, sent, received) = start.step(at(15, 50));
+    assert_eq!((sent, received), (5, 30));
+    assert_eq!(next, at(15, 50));
+    let (next, sent, received) = next.step(at(115, 51));
+    assert_eq!(
+        (sent, received),
+        (100, 1),
+        "from the last report, not the start"
+    );
+    let (_, sent, received) = next.step(at(100, 51));
+    assert_eq!((sent, received), (0, 0));
+}
+
+/// Each loss report is the change since the last one, field by field, and the
+/// next is taken from the state it hands back; a count that went down reports 0.
+#[test]
+fn path_loss_reports_the_change_since_the_last_report() {
+    let at = |sent, lost, bytes, events| PathLoss {
+        sent_packets: sent,
+        lost_packets: lost,
+        lost_bytes: bytes,
+        congestion_events: events,
+    };
+    let (next, delta) = at(100, 2, 2400, 1).step(at(350, 5, 6000, 3));
+    assert_eq!(delta, at(250, 3, 3600, 2));
+    assert_eq!(next, at(350, 5, 6000, 3));
+    let (_, delta) = next.step(at(360, 4, 6000, 3));
+    assert_eq!(
+        delta,
+        at(10, 0, 0, 0),
+        "from the last report, not the start"
+    );
+}
+
+/// A busy conforming peer's reading at tick `t` (acknowledgements, sends and
+/// frames from the peer every tick), with credit-watch readings `credit`: the
+/// other rules never close it, so only the credit rule can.
+fn busy(t: u64, credit: Credit) -> Reading {
+    reading(t * 7, 30_000, t * 9, t * 11).credit(credit)
+}
+
+/// Bytes the floor rate gives in one tick.
+const FLOOR_PER_TICK: u64 = FLOOR_RATE_BYTES_PER_SEC * 2;
+
+/// A send blocked by the peer's credit, with nothing more streamed and
+/// almost nothing acknowledged: closed as soon as it has waited
+/// `CREDIT_LIMITED_MIN`, two intervals after the blocked frame was first
+/// seen (that first interval is not counted: it began at the first sample,
+/// whose time is unknown). A credit raise for another stream (MAX_STREAM_DATA the blocked
+/// send cannot use) sends no STREAM frame, so it changes nothing here.
+#[test]
+fn a_send_starved_of_credit_closes() {
+    let closed = run_why(100, |t| {
+        busy(
+            t,
+            Credit {
+                acked_bytes: 100 * t,
+                blocked: u64::from(t >= 1),
+                stream_frames: 50,
+                writers: 1,
+                ..Credit::default()
+            },
+        )
+    });
+    assert_eq!(closed, Some((3, Stall::CreditStarved)));
+}
+
+/// A peer that raises its credit in tiny steps: each step lets the blocked
+/// send write a little (STREAM frames) and block again at the new limit (a
+/// new blocked frame), so every interval still counts, and the bytes
+/// acknowledged stay under the floor rate: closed.
+#[test]
+fn credit_raised_in_tiny_steps_still_closes() {
+    let closed = run_why(100, |t| {
+        busy(
+            t,
+            Credit {
+                acked_bytes: 4 * 1024 * t,
+                blocked: t,
+                stream_frames: 50 + 3 * t,
+                writers: 1,
+                ..Credit::default()
+            },
+        )
+    });
+    assert_eq!(closed, Some((3, Stall::CreditStarved)));
+}
+
+/// Blocked frames every tick, but every interval also has a batch of
+/// acknowledgements while quinn had data its congestion window held back: a
+/// path limited by its congestion window, a shared uplink (40 busy
+/// connections on 1 MB/s, about 25 KiB/s each, under the floor rate) or a
+/// backlog is not waiting on the peer, and is never closed.
+#[test]
+fn a_congestion_limited_path_under_the_floor_rate_is_never_closed() {
+    let closed = run(1000, |t| {
+        busy(
+            t,
+            Credit {
+                acked_bytes: 50 * 1024 * t,
+                congestion_limited_batches: t,
+                blocked: t,
+                stream_frames: 50 + 40 * t,
+                writers: 3,
+            },
+        )
+    });
+    assert_eq!(closed, None);
+}
+
+/// Waiting on the peer's credit every interval, with the acknowledged rate at
+/// the floor rate or above: never closed. Just under it: closed.
+#[test]
+fn the_floor_rate_is_the_bound() {
+    let at = |per_tick: u64| {
+        run(1000, move |t| {
+            busy(
+                t,
+                Credit {
+                    acked_bytes: per_tick * t,
+                    blocked: t,
+                    stream_frames: 50 + 40 * t,
+                    writers: 1,
+                    ..Credit::default()
+                },
+            )
+        })
+    };
+    assert_eq!(at(FLOOR_PER_TICK), None);
+    assert_eq!(at(2 * FLOOR_PER_TICK), None);
+    assert_eq!(at(FLOOR_PER_TICK - 1), Some(3));
+}
+
+/// A blocked frame from a send that has since ended (nothing writing) does
+/// not keep the path counted as waiting: never closed, however idle.
+#[test]
+fn a_blocked_frame_from_an_ended_send_does_not_count() {
+    let closed = run(1000, |t| {
+        busy(
+            t,
+            Credit {
+                blocked: 1,
+                stream_frames: 50,
+                writers: usize::from(t <= 1),
+                ..Credit::default()
+            },
+        )
+    });
+    assert_eq!(closed, None);
+}
+
+/// A send blocked once, then given credit it uses (STREAM frames, no new
+/// blocked frame), then waiting on a slow source with little acknowledged:
+/// the wait is not the peer's, never closed.
+#[test]
+fn a_send_waiting_on_its_source_after_a_credit_raise_is_not_starved() {
+    let closed = run(1000, |t| {
+        busy(
+            t,
+            Credit {
+                acked_bytes: 100 * t,
+                blocked: u64::from(t >= 1),
+                stream_frames: 50 + u64::from(t >= 2),
+                writers: 1,
+                ..Credit::default()
+            },
+        )
+    });
+    assert_eq!(closed, None);
+}
+
+/// While the egress cap holds this connection's transmits, waiting is this
+/// side's back-pressure: never closed by the credit rule.
+#[test]
+fn a_send_held_by_the_egress_cap_is_not_starved() {
+    let closed = run(100, |t| {
+        busy(
+            t,
+            Credit {
+                blocked: t,
+                stream_frames: 50,
+                writers: 1,
+                ..Credit::default()
+            },
+        )
+        .cap_held(t)
+    });
+    assert_eq!(closed, None);
+}
+
+/// A send blocked by the peer's credit on a path delivering at twice the
+/// floor rate, through an outage in both directions of 3 s or 6 s (no
+/// acknowledgement and nothing acknowledged meanwhile, a loss spell the
+/// dark rule tolerates): the intervals with no acknowledgement say nothing
+/// about credit and are not counted, so the path is not closed as
+/// credit-starved. Counting them would have closed it.
+#[test]
+fn a_credit_blocked_send_through_a_short_outage_is_not_starved() {
+    for outage_ticks in [1u64, 3] {
+        // Delivery stops after tick 4 for `outage_ticks` ticks.
+        let delivered = |t: u64| {
+            let live = if t <= 4 {
+                t
+            } else if t <= 4 + outage_ticks {
+                4
+            } else {
+                t - outage_ticks
+            };
+            2 * FLOOR_PER_TICK * live
+        };
+        let closed = run(40, |t| {
+            let live = t <= 4 || t > 4 + outage_ticks;
+            let acks = if live { t * 7 } else { 28 };
+            reading(acks, 30_000, t * 9, if live { t * 11 } else { 44 }).credit(Credit {
+                acked_bytes: delivered(t),
+                blocked: t,
+                stream_frames: 50 + t,
+                writers: 1,
+                ..Credit::default()
+            })
+        });
+        assert_eq!(closed, None, "a {} s outage", 2 * outage_ticks);
+    }
+}
+
+/// A send blocked by the peer's credit with everything it sent acknowledged
+/// ("settled": nothing outstanding) and then no acknowledgement at all, as
+/// when the peer withholds credit and this side has nothing more it may
+/// send: such intervals count only once they fill the window, as the dark
+/// rule's outage must, so a quiet spell of 4 or 6 s is not closed and one
+/// that lasts the window is, as credit-starved.
+#[test]
+fn a_settled_credit_wait_closes_only_when_it_fills_the_window() {
+    let quiet_after = 3u64;
+    let at = |quiet_ticks: u64| {
+        run_why(40, move |t| {
+            let quiet = t > quiet_after && t <= quiet_after + quiet_ticks;
+            let live = if t <= quiet_after {
+                t
+            } else if quiet {
+                quiet_after
+            } else {
+                t - quiet_ticks
+            };
+            reading(live * 7, 0, 10 + live, 100 + live).credit(Credit {
+                acked_bytes: 2 * FLOOR_PER_TICK * live,
+                blocked: live,
+                stream_frames: 50 + live,
+                writers: 1,
+                ..Credit::default()
+            })
+        })
+    };
+    assert_eq!(at(2), None, "a 4 s quiet spell");
+    assert_eq!(at(3), None, "a 6 s quiet spell");
+    assert_eq!(at(30), Some((quiet_after + 5, Stall::CreditStarved)));
+}
+
+/// A send blocked by the peer's credit whose last batch of acknowledgements
+/// left nothing in flight, and which then sends (its blocked frame, say)
+/// just before an outage: that send is outstanding though no batch counts
+/// it, so the silence that follows is not "settled" waiting and the credit
+/// rule does not count it; whether the peer is reachable is the dark rule's.
+/// Counted as settled, the path would close as credit-starved at the
+/// window.
+#[test]
+fn a_send_after_the_last_batch_is_not_settled_waiting() {
+    let closed = run_why(40, |t| {
+        let live = t.min(3);
+        reading(live * 7, 0, 10 + t.min(4), 100 + live).credit(Credit {
+            acked_bytes: 2 * FLOOR_PER_TICK * live,
+            blocked: live,
+            stream_frames: 50 + live,
+            writers: 1,
+            ..Credit::default()
+        })
+    });
+    assert!(
+        !matches!(closed, Some((_, Stall::CreditStarved))),
+        "{closed:?}"
+    );
+}
+
+/// This side's runtime stalls for 16 s (quinn's driver with it, so nothing
+/// moves) in the middle of a credit-limited transfer delivering at twice the
+/// floor: the late sample counts as one tick on the watch's clock, so the
+/// stall does not read as 16 s of waiting with one window acknowledged.
+#[test]
+fn a_stall_of_this_sides_runtime_does_not_starve_the_credit_rule() {
+    let times: Vec<u64> = (0..=4)
+        .map(|i| 2 * i)
+        .chain((0..=20).map(|i| 24 + 2 * i))
+        .collect();
+    let record = Arc::default();
+    let sample = |i: u64| {
+        AckSample::synthetic(&record, i * 7, i * 7, 30_000, i * 9, i * 11, NO_CAP).with_credit(
+            2 * FLOOR_PER_TICK * i,
+            0,
+            i,
+            50 + i,
+            1,
+        )
+    };
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), false);
+    let closed = (1..times.len()).find_map(|i| {
+        watch
+            .observe(times[i] * SEC, sample(i as u64))
+            .then(|| (i, watch.stall().expect("a reason")))
+    });
+    assert_eq!(closed, None);
+}
+
+/// The floor follows the round trip: at a 3 s round trip an honest receiver
+/// with the smallest window (64 KiB) returns 64 KiB per round trip, about
+/// 21.8 KB/s, under the 32 KiB/s floor, and is not closed; the floor at that
+/// round trip is 64 KiB / 3 s. A peer cannot lower it further by acknowledging
+/// later: past `CREDIT_FLOOR_RTT_MAX` (4 s) the floor stays at 16 KiB/s, so a
+/// path delivering at 12 KiB/s on a claimed 8 s round trip is closed.
+#[test]
+fn the_credit_floor_follows_the_round_trip_up_to_its_cap() {
+    assert_eq!(credit_floor_rate(Duration::ZERO), FLOOR_RATE_BYTES_PER_SEC);
+    assert_eq!(
+        credit_floor_rate(Duration::from_secs(1)),
+        FLOOR_RATE_BYTES_PER_SEC
+    );
+    assert_eq!(credit_floor_rate(Duration::from_secs(4)), 16 * 1024);
+    assert_eq!(credit_floor_rate(Duration::from_secs(8)), 16 * 1024);
+    let at = |rtt: Duration, rate: u64| {
+        run_why(100, move |t| {
+            busy(
+                t,
+                Credit {
+                    acked_bytes: rate * 2 * t,
+                    blocked: t,
+                    stream_frames: 50 + t,
+                    writers: 1,
+                    ..Credit::default()
+                },
+            )
+            .rtt(rtt)
+        })
+    };
+    let far = 64 * 1024 / 3;
+    assert_eq!(at(Duration::from_secs(3), far + 512), None);
+    assert_eq!(
+        at(Duration::from_secs(1), far + 512),
+        Some((3, Stall::CreditStarved))
+    );
+    assert_eq!(
+        at(Duration::from_secs(8), 12 * 1024),
+        Some((3, Stall::CreditStarved))
+    );
+}
+
+/// Feed a watch a busy conforming peer's readings (the other rules never
+/// close it), one every 2 s, with stream-credit readings `at(t)`: (sends
+/// waiting for stream credit, streams ended, streams opened).
+/// The first tick at which it closed, and why.
+fn run_stream_credit(ticks: u64, at: impl Fn(u64) -> (usize, u64, u64)) -> Option<(u64, Stall)> {
+    let record = Arc::default();
+    let sample = |t: u64| {
+        let (waiting, acked, opened) = at(t);
+        AckSample::synthetic(&record, t * 7, t * 7, 30_000, t * 9, t * 11, NO_CAP)
+            .with_stream_credit(waiting, acked, opened)
+    };
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), false);
+    (1..=ticks).find_map(|t| {
+        watch
+            .observe(t * 2 * SEC, sample(t))
+            .then(|| (t, watch.stall().expect("a reason")))
+    })
+}
+
+/// The stream-credit rule, with literal times (ticks are 2 s). 16 streams
+/// opened, all in flight; from tick 1 (2 s) a send waits and nothing more
+/// opens, and the 16 streams are wholly acknowledged at tick 2, more than
+/// the 9 an honest peer needs before it grants credit.
+/// - Still withheld at 62 s (tick 31, the spell 60 s old): closed.
+/// - A stream opens at 60 s (tick 30, the spell 58 s old): the grant ends
+///   the spell; one every 29 ticks never closes.
+/// - Only 8 acknowledged during the spell (of 16 in flight): not closed.
+/// - The send gives up at 10 s and none waits again: no demand in the last
+///   20 s at 62 s, not closed.
+/// - A send seen waiting only every third sample (it waits 2 s and goes on
+///   UDP): the spell survives the gaps, closed at 62 s.
+/// - Everything was acknowledged before the spell began (nothing in flight,
+///   the peer holds the slots): closed at 62 s.
+#[test]
+fn a_peer_that_withholds_stream_credit_is_closed() {
+    let acked = |t: u64| if t >= 2 { 16 } else { 0 };
+    assert_eq!(
+        run_stream_credit(200, |t| (usize::from(t >= 1), acked(t), 16)),
+        Some((31, Stall::StreamCreditWithheld))
+    );
+    assert_eq!(
+        run_stream_credit(200, |t| (
+            usize::from(t >= 1),
+            acked(t) + 16 * (t / 30),
+            16 + t / 30
+        )),
+        None,
+        "a grant every 60 s"
+    );
+    assert_eq!(
+        run_stream_credit(200, |t| (
+            usize::from(t >= 1),
+            if t >= 2 { 8 } else { 0 },
+            16
+        )),
+        None,
+        "fewer freed than an honest peer needs"
+    );
+    assert_eq!(
+        run_stream_credit(200, |t| (usize::from((1..=5).contains(&t)), acked(t), 16)),
+        None,
+        "no demand left"
+    );
+    assert_eq!(
+        run_stream_credit(200, |t| (usize::from(t % 3 == 1), acked(t), 16)),
+        Some((31, Stall::StreamCreditWithheld)),
+        "a waiter now and then"
+    );
+    assert_eq!(
+        run_stream_credit(200, |t| (usize::from(t >= 1), 16, 16)),
+        Some((31, Stall::StreamCreditWithheld)),
+        "all ended before the spell"
+    );
+    // One stream the peer stopped long before (ended, so not live), then 16
+    // live ones that all end at tick 2: still closed at 62 s.
+    assert_eq!(
+        run_stream_credit(200, |t| (
+            usize::from(t >= 1),
+            if t >= 2 { 17 } else { 1 },
+            17
+        )),
+        Some((31, Stall::StreamCreditWithheld)),
+        "a stream stopped before the spell is not live"
+    );
+    // A waiter at ticks 1-5, then none for 70 s, then one at tick 40: the
+    // first spell ended 20 s after its last waiter, so the one at tick 40
+    // starts a new spell and closes nothing at once.
+    assert_eq!(
+        run_stream_credit(60, |t| (
+            usize::from((1..=5).contains(&t) || t == 40),
+            acked(t),
+            16
+        )),
+        None,
+        "a spell with no waiter for 20 s is over"
+    );
+}
+
+/// A peer that withholds a small limit (4 streams): only 4 of this side's
+/// streams opened, and all 4 in flight when the spell began were wholly
+/// acknowledged during it, which is every one there was: closed at 62 s.
+/// With one of them not acknowledged it is not.
+#[test]
+fn a_peer_that_withholds_a_small_stream_limit_is_closed() {
+    assert_eq!(
+        run_stream_credit(200, |t| (
+            usize::from(t >= 1),
+            if t >= 2 { 4 } else { 0 },
+            4
+        )),
+        Some((31, Stall::StreamCreditWithheld))
+    );
+    assert_eq!(
+        run_stream_credit(200, |t| (
+            usize::from(t >= 1),
+            if t >= 2 { 3 } else { 0 },
+            4
+        )),
+        None
+    );
+}
+
+/// Feed a watch a busy conforming peer's readings (acknowledgements every
+/// tick, so no other rule closes it), one at each of `times` (seconds), with
+/// `expiries(i)` ack waits run out so far, on a path with a UDP session or
+/// not (the `udp_fallback` of `AckWatch::new`); the indices at which the ack-wait
+/// expiry rule would have closed the path, and the index at which anything
+/// closed it, where the run stops.
+fn run_expiries(
+    times: &[u64],
+    expiries: impl Fn(usize) -> u64,
+    udp_fallback: bool,
+) -> (Vec<usize>, Option<usize>) {
+    let record = Arc::default();
+    let sample = |i: usize| {
+        let t = i as u64;
+        AckSample::synthetic(&record, t * 7, t * 7, 30_000, t * 9, t * 11, NO_CAP)
+            .with_ack_wait_expiries(expiries(i))
+    };
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), udp_fallback);
+    let mut would = Vec::new();
+    for (i, time) in times.iter().enumerate().skip(1) {
+        let before = watch.would_close();
+        if watch.observe(time * SEC, sample(i)) {
+            assert_eq!(watch.stall(), Some(Stall::AckWaitsExpired));
+            return (would, Some(i));
+        }
+        if watch.would_close() > before {
+            would.push(i);
+        }
+    }
+    (would, None)
+}
+
+/// The ack-wait expiry rule, with literal times, on a peer that acknowledges
+/// everything else at every sample (acknowledgements never reset it). On a
+/// path with a UDP session it only observes
+/// (`ACK_WAITS_EXPIRED_CLOSES_WITH_UDP`): the path is never closed, and a
+/// would-close is counted:
+/// - three expiries at 2, 10 and 20 min: at the third;
+/// - three at once: at that sample;
+/// - six at 2, 4, 6, 8, 10 and 12 min: at the third and the sixth (each count
+///   starts the window afresh);
+/// - two, then a third 31 min after the first: the first has left the 30 min
+///   window, so only two count, none;
+/// - two only: none.
+///
+/// On a path with no UDP session (a native connection's) the same cases
+/// close the path at the sample the would-close was counted at, and none
+/// that counted none.
+#[test]
+fn ack_wait_expiries_within_the_window_close_only_a_path_without_udp() {
+    const _: () = assert!(
+        !ACK_WAITS_EXPIRED_CLOSES_WITH_UDP,
+        "the rule only observes on a path with UDP"
+    );
+    // Samples every 2 s for 40 min.
+    let times: Vec<u64> = (0..=1200).map(|i| 2 * i).collect();
+    let at = |minutes: u64| (minutes * 60 / 2) as usize;
+    let counted =
+        |marks: Vec<usize>| move |i: usize| marks.iter().filter(|&&m| i >= m).count() as u64;
+    type Expiries<'a> = Box<dyn Fn(usize) -> u64 + 'a>;
+    let cases: Vec<(Expiries<'_>, Vec<usize>)> = vec![
+        (Box::new(counted(vec![at(2), at(10), at(20)])), vec![at(20)]),
+        (Box::new(|i| if i >= at(5) { 3 } else { 0 }), vec![at(5)]),
+        (
+            Box::new(counted((1..=6).map(|m| at(2 * m)).collect())),
+            vec![at(6), at(12)],
+        ),
+        (Box::new(counted(vec![at(2), at(10), at(33)])), vec![]),
+        (Box::new(counted(vec![at(2), at(10)])), vec![]),
+    ];
+    for (expiries, would) in &cases {
+        assert_eq!(
+            run_expiries(&times, expiries, true),
+            (would.clone(), None),
+            "with UDP: {would:?}"
+        );
+        assert_eq!(
+            run_expiries(&times, expiries, false),
+            (Vec::new(), would.first().copied()),
+            "without UDP: {would:?}"
+        );
+    }
+}
+
+/// Three late ends within 30 min are a would-close under `late_ends` on a path
+/// with a UDP session (`LATE_ENDS_CLOSES_WITH_UDP` is false), the window
+/// starting afresh, and that path is never closed; on a path without one the
+/// third closes it, under `late_ends`. Two, or a third past the window, count
+/// none and close nothing.
+#[test]
+fn late_ends_within_the_window_would_close_with_udp_and_close_without() {
+    const _: () = assert!(!LATE_ENDS_CLOSES_WITH_UDP);
+    const _: () = assert!(!LATE_ENDS_CLOSE_NATIVE, "the rule ships dark");
+    let times: Vec<u64> = (0..=1200).map(|i| 2 * i).collect();
+    let at = |minutes: u64| (minutes * 60 / 2) as usize;
+    let counted =
+        |marks: Vec<usize>| move |i: usize| marks.iter().filter(|&&m| i >= m).count() as u64;
+    // (would-close samples, the sample the watch closed at and why).
+    let run = |late: &dyn Fn(usize) -> u64, udp_fallback: bool, enforcing: bool| {
+        let record = Arc::default();
+        let sample = |i: usize| {
+            let t = i as u64;
+            AckSample::synthetic(&record, t * 7, t * 7, 30_000, t * 9, t * 11, NO_CAP)
+                .with_late_ends(late(i))
+        };
+        let mut watch =
+            AckWatch::new(ACK_WATCH_WINDOW, sample(0), udp_fallback).closing_late_ends(enforcing);
+        let mut would = Vec::new();
+        for (i, time) in times.iter().enumerate().skip(1) {
+            let before = watch.late_would_close();
+            if watch.observe(time * SEC, sample(i)) {
+                assert_eq!(watch.would_close(), 0, "not counted as ack-wait expiries");
+                return (would, Some((i, watch.stall())));
+            }
+            if watch.late_would_close() > before {
+                would.push(i);
+            }
+        }
+        assert_eq!(watch.would_close(), 0, "not counted as ack-wait expiries");
+        (would, None)
+    };
+    type Late = Box<dyn Fn(usize) -> u64>;
+    let cases: Vec<(Late, Vec<usize>)> = vec![
+        (Box::new(counted(vec![at(2), at(10), at(20)])), vec![at(20)]),
+        (
+            Box::new(counted((1..=6).map(|m| at(2 * m)).collect())),
+            vec![at(6), at(12)],
+        ),
+        (Box::new(counted(vec![at(2), at(10), at(33)])), vec![]),
+        (Box::new(counted(vec![at(2), at(10)])), vec![]),
+    ];
+    for (late, would) in &cases {
+        assert_eq!(
+            run(late, true, true),
+            (would.clone(), None),
+            "with UDP: {would:?}"
+        );
+        // As shipped (`LATE_ENDS_CLOSE_NATIVE` false): a native path counts
+        // the same would-closes and is never closed.
+        assert_eq!(
+            run(late, false, false),
+            (would.clone(), None),
+            "native, rule dark: {would:?}"
+        );
+        let (_, closed) = run(late, false, true);
+        assert_eq!(
+            closed,
+            would.first().map(|&i| (i, Some(Stall::LateEnds))),
+            "without UDP: {would:?}"
+        );
+    }
+}
+
+/// The late-end rule counts episodes, not ends (`LATE_END_EPISODE_GAP`): any
+/// number of late ends seen within a minute of the last counted one are the
+/// same episode, so one event that leaves many sends' ends late together (a
+/// loss burst, an outage onset: up to 48 permits and 64 Shorts wait) is one
+/// strike and cannot close a path. Three episodes more than a minute apart,
+/// within 30 min, do.
+#[test]
+fn a_burst_of_late_ends_is_one_episode() {
+    let times: Vec<u64> = (0..=900).map(|i| 2 * i).collect();
+    let at = |seconds: u64| (seconds / 2) as usize;
+    let counted =
+        |marks: Vec<usize>| move |i: usize| marks.iter().filter(|&&m| i >= m).count() as u64;
+    let run = |late: &dyn Fn(usize) -> u64| {
+        let record = Arc::default();
+        let sample = |i: usize| {
+            let t = i as u64;
+            AckSample::synthetic(&record, t * 7, t * 7, 30_000, t * 9, t * 11, NO_CAP)
+                .with_late_ends(late(i))
+        };
+        let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), false).closing_late_ends(true);
+        for (i, time) in times.iter().enumerate().skip(1) {
+            if watch.observe(time * SEC, sample(i)) {
+                return Some((i, watch.stall()));
+            }
+        }
+        None
+    };
+    // 112 late ends (every permit and Short) in one sample: no close.
+    assert_eq!(run(&|i| if i >= at(100) { 112 } else { 0 }), None);
+    // Three ends in successive samples, then three more within a minute: still
+    // one episode.
+    assert_eq!(
+        run(&counted(vec![
+            at(100),
+            at(102),
+            at(104),
+            at(120),
+            at(130),
+            at(158)
+        ])),
+        None
+    );
+    // The gap is pinned at 60 s, `>=`: late ends at 100, 160 and 220 s are three
+    // episodes (close at 220); at 100, 158 and 216 s the second is 58 s after
+    // the first, so it is the same episode and only two count.
+    assert_eq!(
+        run(&counted(vec![at(100), at(160), at(220)])),
+        Some((at(220), Some(Stall::LateEnds)))
+    );
+    assert_eq!(run(&counted(vec![at(100), at(158), at(216)])), None);
+    // A late end at every sample for minutes is one strike a minute: closes
+    // at the third, two minutes after the first.
+    assert_eq!(
+        run(&|i| if i >= at(100) {
+            (i - at(100)) as u64 + 1
+        } else {
+            0
+        }),
+        Some((at(220), Some(Stall::LateEnds)))
+    );
+    assert_eq!(LATE_END_EPISODE_GAP, Duration::from_secs(60));
+    // Three episodes a minute and a bit apart, each with a burst: the third
+    // closes.
+    let burst = |from: usize| move |i: usize| if i >= from { 50 } else { 0 };
+    let (b1, b2, b3) = (burst(at(100)), burst(at(170)), burst(at(240)));
+    assert_eq!(
+        run(&|i| b1(i) + b2(i) + b3(i)),
+        Some((at(240), Some(Stall::LateEnds)))
+    );
+    // Two episodes do not.
+    assert_eq!(run(&|i| b1(i) + b2(i)), None);
+}
+
+/// An observe-only would-close empties the strike window, but not the episode
+/// boundary: late ends at 100, 160, 220, 222, 282 and 342 s are five episodes
+/// (220 and 222 are one), so there is ONE would-close (at 220), not two, which
+/// the field's would-close rate would otherwise overstate. A burst of samples
+/// straight after a would-close is part of the same episode.
+#[test]
+fn a_would_close_reset_does_not_split_an_episode() {
+    let times: Vec<u64> = (0..=300).map(|i| 2 * i).collect();
+    let at = |seconds: u64| (seconds / 2) as usize;
+    let run = |late: &dyn Fn(usize) -> u64| {
+        let record = Arc::default();
+        let sample = |i: usize| {
+            let t = i as u64;
+            AckSample::synthetic(&record, t * 7, t * 7, 30_000, t * 9, t * 11, NO_CAP)
+                .with_late_ends(late(i))
+        };
+        let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), true);
+        let mut would = Vec::new();
+        for (i, time) in times.iter().enumerate().skip(1) {
+            let before = watch.late_would_close();
+            assert!(
+                !watch.observe(time * SEC, sample(i)),
+                "a UDP path is not closed"
+            );
+            if watch.late_would_close() > before {
+                would.push(i);
+            }
+        }
+        would
+    };
+    let marks =
+        |marks: Vec<usize>| move |i: usize| marks.iter().filter(|&&m| i >= m).count() as u64;
+    assert_eq!(
+        run(&marks(vec![
+            at(100),
+            at(160),
+            at(220),
+            at(222),
+            at(282),
+            at(342)
+        ])),
+        vec![at(220)]
+    );
+    // A late end at every sample from 100 s: one episode a minute, so a
+    // would-close every three minutes (220, 400, 580 s).
+    assert_eq!(
+        run(&|i| if i >= at(100) {
+            (i - at(100)) as u64 + 1
+        } else {
+            0
+        }),
+        vec![at(220), at(400), at(580)]
+    );
+}
+
+/// The labels `quic_stall_close_<label>` counts under are the stalls'
+/// labels, in their index order, so a close is counted under its own name.
+#[test]
+fn stall_close_labels_follow_the_stalls() {
+    for stall in [
+        Stall::NotAcknowledging,
+        Stall::Dark,
+        Stall::CreditStarved,
+        Stall::StreamCreditWithheld,
+        Stall::AckWaitsExpired,
+        Stall::LateEnds,
+    ] {
+        assert_eq!(
+            crate::transport::metrics::STALL_CLOSE_LABELS[stall.index()],
+            stall.label()
+        );
+    }
+}
+
+/// The egress cap holds for most of each window and releases for one
+/// interval in five: only the released intervals can count, 2 s of every
+/// 10 s, under `CREDIT_LIMITED_MIN`, so the send is never closed, though it
+/// is blocked and almost nothing is acknowledged throughout. Counting the
+/// held intervals too would close it at the first released sample.
+#[test]
+fn a_send_held_by_the_egress_cap_for_part_of_the_window_is_not_starved() {
+    let held = |t: u64| t % 5 != 0;
+    let closed = run(100, |t| {
+        let reading = busy(
+            t,
+            Credit {
+                acked_bytes: 100 * t,
+                blocked: t,
+                stream_frames: 50,
+                writers: 1,
+                ..Credit::default()
+            },
+        );
+        // Hold events so far, unchanged at a released sample.
+        let holds = (1..=t).filter(|&i| held(i)).count() as u64;
+        if held(t) {
+            reading.cap_held(holds)
+        } else {
+            Reading {
+                cap_holds: holds,
+                ..reading
+            }
+        }
+    });
+    assert_eq!(closed, None);
+}
+
+/// One interval with a block is under `CREDIT_LIMITED_MIN` (the block may
+/// have come at its end): a send that blocks once, as an honest one may on
+/// the connection's small first window, and then streams as credit comes,
+/// with little acknowledged by then, is never closed.
+#[test]
+fn a_single_block_then_streaming_is_not_starved() {
+    let closed = run(100, |t| {
+        busy(
+            t,
+            Credit {
+                acked_bytes: if t <= 2 { 0 } else { 2 * FLOOR_PER_TICK * t },
+                blocked: u64::from(t >= 2),
+                stream_frames: if t <= 2 { 50 } else { 50 + t },
+                writers: 1,
+                ..Credit::default()
+            },
+        )
+    });
+    assert_eq!(closed, None);
+}
+
+/// A peer that raises its credit in one interval and lets the send block in
+/// the next, over and over, with little acknowledged: every other interval
+/// counts, and it is closed once two have.
+#[test]
+fn credit_raised_every_other_interval_still_closes() {
+    let closed = run_why(100, |t| {
+        busy(
+            t,
+            Credit {
+                acked_bytes: 1024 * t,
+                blocked: t.div_ceil(2),
+                stream_frames: 50 + t / 2,
+                writers: 1,
+                ..Credit::default()
+            },
+        )
+    });
+    assert!(
+        matches!(closed, Some((tick, Stall::CreditStarved)) if tick <= 5),
+        "{closed:?}"
+    );
 }

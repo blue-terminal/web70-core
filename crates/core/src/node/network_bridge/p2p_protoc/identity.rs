@@ -39,6 +39,7 @@ use std::net::SocketAddr;
 use crate::transport::TransportPublicKey;
 
 use super::ConnectionEntry;
+use super::connection_map::ConnectionMap;
 
 /// How a connection's peer identity was bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub(super) enum IdentitySource {
     /// had none. Also any key bound after waiting for another connection to
     /// release it, whatever started the wait.
     Claimed,
+    /// The key a QUIC-native connection's peer proved in the TLS handshake
+    /// (the handshake is pinned to the key the node dialled or accepted), so
+    /// it is neither only dialled nor only claimed.
+    Proven,
 }
 
 /// A binding that was not made because another connection held the key. It
@@ -183,6 +188,23 @@ pub(super) enum BindOutcome {
 /// count too, stamped at the path's next 2 s watch tick.
 pub(super) const HOLD_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
+// The survivor rule treats a native connection silent for HOLD_WINDOW as
+// gone; with keepalives at KEEPALIVE_INTERVAL that takes at least two lost
+// keepalives in a row, not one.
+const _: () = assert!(
+    HOLD_WINDOW.as_nanos() >= 2 * crate::transport::quic::config::KEEPALIVE_INTERVAL.as_nanos()
+);
+
+/// Whether `entry`'s transport received an authenticated packet within
+/// [`HOLD_WINDOW`]. A transport that does not report receipt (a test double)
+/// counts as heard from.
+pub(super) fn heard_from_recently(entry: &ConnectionEntry) -> bool {
+    entry
+        .receipt
+        .as_ref()
+        .is_none_or(|stamp| stamp.since_last_receipt() <= HOLD_WINDOW)
+}
+
 /// The connection, other than `exclude`, bound to `key`, and whether it was
 /// heard from within [`HOLD_WINDOW`]. A connection whose transport does not
 /// report receipt (a test double) counts as heard from.
@@ -191,12 +213,7 @@ pub(super) fn key_holder(
     exclude: Option<SocketAddr>,
     key: &TransportPublicKey,
 ) -> Option<(SocketAddr, bool)> {
-    let live = |entry: &ConnectionEntry| {
-        entry
-            .receipt
-            .as_ref()
-            .is_none_or(|stamp| stamp.since_last_receipt() <= HOLD_WINDOW)
-    };
+    let live = heard_from_recently;
     let mut quiet = None;
     for (addr, entry) in connections {
         if Some(*addr) == exclude || entry.identity.key() != Some(key) {
@@ -246,7 +263,7 @@ pub(super) fn check(
 /// pending for the same key keeps `promote` if either says so), `None`
 /// leaves the connection as it was.
 pub(super) fn bind(
-    connections: &mut BTreeMap<SocketAddr, ConnectionEntry>,
+    connections: &mut ConnectionMap,
     index: &mut KeyIndex,
     addr: SocketAddr,
     key: &TransportPublicKey,
@@ -353,7 +370,7 @@ pub(super) const LONG_CLAIM_WAIT: std::time::Duration =
 /// counted, so a claim is returned once. The caller calls this only while a
 /// holder that is heard from holds `key`.
 pub(super) fn mark_long_waits(
-    connections: &mut BTreeMap<SocketAddr, ConnectionEntry>,
+    connections: &mut ConnectionMap,
     key: &TransportPublicKey,
     now: tokio::time::Instant,
 ) -> Vec<SocketAddr> {
@@ -374,10 +391,7 @@ pub(super) fn mark_long_waits(
 
 /// Mark the newest pending claim of `key` as promoting: it takes the ring
 /// place of a holder in the ring that is being replaced for it.
-pub(super) fn promote_newest_claim(
-    connections: &mut BTreeMap<SocketAddr, ConnectionEntry>,
-    key: &TransportPublicKey,
-) {
+pub(super) fn promote_newest_claim(connections: &mut ConnectionMap, key: &TransportPublicKey) {
     if let Some((claimant, _)) = pending_claimant(connections, None, key) {
         if let Some(entry) = connections.get_mut(&claimant) {
             if let State::Pending(claim) = &mut entry.identity.0 {
@@ -462,7 +476,7 @@ mod tests {
     }
 
     struct Table {
-        connections: BTreeMap<SocketAddr, ConnectionEntry>,
+        connections: ConnectionMap,
         index: KeyIndex,
         next_id: u64,
     }
@@ -470,7 +484,7 @@ mod tests {
     impl Table {
         fn new() -> Self {
             Self {
-                connections: BTreeMap::new(),
+                connections: ConnectionMap::untracked(),
                 index: KeyIndex::default(),
                 next_id: 0,
             }
@@ -490,6 +504,8 @@ mod tests {
                     created_at: now,
                     link_use: super::super::zombie_sweep::LinkUseStamp::new(now),
                     remote_version: None,
+                    native: false,
+                    frame_seen: true,
                 },
             );
         }
@@ -512,7 +528,7 @@ mod tests {
         }
 
         fn close(&mut self, at: SocketAddr, key: &TransportPublicKey) -> Release {
-            self.connections.remove(&at);
+            self.connections.remove(at);
             release(&self.connections, &mut self.index, at, key)
         }
     }
@@ -819,7 +835,7 @@ mod tests {
         );
         t.bind(addr(61), &k, IdentitySource::Claimed, Some(false));
         assert!(t.index.may_have_pending_claims());
-        t.connections.remove(&addr(61));
+        t.connections.remove(addr(61));
         clear_pending_hint(&t.connections, &mut t.index);
         assert!(!t.index.may_have_pending_claims());
     }

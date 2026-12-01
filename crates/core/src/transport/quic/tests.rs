@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use super::config::{
     self, ALPN, INCOMING_BUFFER_BYTES, INCOMING_BUFFER_TOTAL_BYTES, KEEPALIVE_INTERVAL,
-    MAX_INCOMING, MAX_UDP_PAYLOAD, MAX_WINDOW_BYTES, MIN_WINDOW_BYTES,
+    MAX_INCOMING, MAX_UDP_PAYLOAD,
 };
 use super::identity::{PeerKey, PinnedClientKey, PinnedServerKey, QuicIdentity};
 use super::test_tls::TestIdentity;
@@ -35,11 +35,11 @@ pub(in crate::transport) const SEED: u64 = 0x0059_40C2;
 
 /// One datagram as a test socket saw it leave.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Sent {
-    at_ns: u64,
-    from: SocketAddr,
-    to: SocketAddr,
-    bytes: Vec<u8>,
+pub(in crate::transport::quic) struct Sent {
+    pub(in crate::transport::quic) at_ns: u64,
+    pub(in crate::transport::quic) from: SocketAddr,
+    pub(in crate::transport::quic) to: SocketAddr,
+    pub(in crate::transport::quic) bytes: Vec<u8>,
 }
 
 /// A socket that records every datagram sent through it, with the time on
@@ -49,9 +49,16 @@ struct Recording<S> {
     addr: SocketAddr,
     time: VirtualTime,
     log: Arc<Mutex<Vec<Sent>>>,
+    /// While set, a datagram sent through this socket is lost on the way:
+    /// the send reports success and nothing is delivered or logged.
+    muted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<S: Socket> Recording<S> {
+    fn is_muted(&self) -> bool {
+        self.muted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn note(&self, buf: &[u8], to: SocketAddr) {
         self.log.lock().unwrap().push(Sent {
             at_ns: self.time.now_nanos(),
@@ -72,18 +79,27 @@ impl<S: Socket> Socket for Recording<S> {
     }
 
     async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        if self.is_muted() {
+            return Ok(buf.len());
+        }
         let sent = self.inner.send_to(buf, target).await?;
         self.note(buf, target);
         Ok(sent)
     }
 
     fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        if self.is_muted() {
+            return Ok(buf.len());
+        }
         let sent = self.inner.send_to_blocking(buf, target)?;
         self.note(buf, target);
         Ok(sent)
     }
 
     fn try_send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+        if self.is_muted() {
+            return Ok(buf.len());
+        }
         let sent = self.inner.try_send_to(buf, target)?;
         self.note(buf, target);
         Ok(sent)
@@ -136,6 +152,117 @@ where
             "virtual time passed {limit:?} before the future finished"
         );
     }
+}
+
+/// [`drive`] on a multi-thread runtime. The clock moves to the next wakeup
+/// only when the runtime is idle ([`idle_workers`]): every worker parked
+/// and nothing in the global queue, the same on two readings a real-time
+/// millisecond apart (a worker that ran in between changes its park count).
+/// Moving it while a worker is still busy (a handshake's crypto in a debug
+/// build, say) fires that work's timers before it has had a chance to run,
+/// up to quinn's idle timeout (#6220). A stuck test is caught by the
+/// caller's real-time limit.
+///
+/// Must run on the thread that called `block_on`, not on a worker: its own
+/// worker would never read as parked.
+///
+/// Limits: idleness is read from the workers only. Work elsewhere is
+/// invisible to it: `spawn_blocking` and `block_in_place` threads, a
+/// `std::thread` that wakes tasks, real I/O or real-time timers. So is a
+/// worker preempted between parking and taking a task another thread just
+/// queued for it, for as long as the global queue is not read. A caller with
+/// any of those can still have the clock advanced over busy work; the QUIC
+/// tests here use none (in-memory sockets on virtual time).
+///
+/// A run that cannot go on prints why once, so a caller's real-time watchdog
+/// failure shows it: the runtime never read as idle for
+/// [`DRIVE_DIAGNOSTIC_CHECKS`] checks in a row (busy work it cannot see the
+/// end of, or a task that never parks), or it was idle with no wakeup left
+/// to advance to for as many (a lost wakeup, or a task waiting on something
+/// no timer will bring).
+pub(in crate::transport) async fn drive_on_threads<F>(
+    time: &VirtualTime,
+    limit: Duration,
+    fut: F,
+) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    assert_ne!(
+        std::thread::current().name(),
+        Some("tokio-rt-worker"),
+        "drive_on_threads runs on the block_on thread, not on a worker"
+    );
+    let task = tokio::spawn(fut);
+    let limit_ns = time.now_nanos() + limit.as_nanos() as u64;
+    // Checks in a row that found the runtime busy, and that found it idle
+    // with nothing to advance to.
+    let (mut busy, mut stuck) = (0u32, 0u32);
+    loop {
+        for _ in 0..64 {
+            if task.is_finished() {
+                return task.await.expect("the driven future panicked");
+            }
+            tokio::task::yield_now().await;
+        }
+        let before = idle_workers();
+        // Blocks only this thread (not a worker), and sets no runtime timer
+        // that would wake the worker holding the time driver and change its
+        // park count.
+        std::thread::sleep(Duration::from_millis(1));
+        if task.is_finished() {
+            return task.await.expect("the driven future panicked");
+        }
+        if before.is_none() || before != idle_workers() {
+            busy += 1;
+            if busy == DRIVE_DIAGNOSTIC_CHECKS {
+                eprintln!(
+                    "drive_on_threads: the runtime has not been idle for {busy} checks in a row \
+                     at {} ns: work it cannot see the end of, or a task that never parks",
+                    time.now_nanos()
+                );
+            }
+            continue;
+        }
+        busy = 0;
+        if time.advance_to_next_wakeup().is_none() {
+            stuck += 1;
+            if stuck == DRIVE_DIAGNOSTIC_CHECKS {
+                eprintln!(
+                    "drive_on_threads: the runtime is idle and no wakeup is left to advance to \
+                     at {} ns: a lost wakeup, or a task waiting on something no timer brings",
+                    time.now_nanos()
+                );
+            }
+            continue;
+        }
+        stuck = 0;
+        assert!(
+            time.now_nanos() <= limit_ns,
+            "virtual time passed {limit:?} before the future finished, advancing only while \
+             the runtime was idle"
+        );
+    }
+}
+
+/// Checks in a row of one kind after which [`drive_on_threads`] prints why
+/// it cannot go on: about a second or more of real time.
+const DRIVE_DIAGNOSTIC_CHECKS: u32 = 1000;
+
+/// Each worker's park count if the runtime is idle (every worker parked,
+/// none queued globally), else `None`. Two equal readings mean no worker
+/// ran between them.
+fn idle_workers() -> Option<Vec<u64>> {
+    let metrics = tokio::runtime::Handle::current().metrics();
+    if metrics.global_queue_depth() > 0 {
+        return None;
+    }
+    let counts: Vec<u64> = (0..metrics.num_workers())
+        .map(|worker| metrics.worker_park_unpark_count(worker))
+        .collect();
+    // Odd while the worker is parked.
+    counts.iter().all(|count| count % 2 == 1).then_some(counts)
 }
 
 /// How long a QUIC test may run, in real time, before it is failed.
@@ -198,12 +325,17 @@ fn debug_field(debug: &str, name: &str) -> String {
     panic!("no field {name:?} in {debug}");
 }
 
-/// Settings with windows of [`MAX_WINDOW_BYTES`], so a 1 MiB stream fits.
-fn settings() -> QuicSettings {
+/// The window test endpoints start with, and keep: test paths have no budget
+/// meter. 2 MiB, so a 1 MiB stream fits.
+pub(super) const TEST_WINDOW: u64 = 2 * 1024 * 1024;
+
+/// Settings with windows of [`TEST_WINDOW`].
+pub(in crate::transport::quic) fn settings() -> QuicSettings {
     QuicSettings {
-        max_connections: 4,
         memory_limit: 1024 * 1024 * 1024,
         idle_timeout: None,
+        initial_window: Some(TEST_WINDOW),
+        rate_limit: Default::default(),
     }
 }
 
@@ -220,6 +352,8 @@ pub(in crate::transport::quic) struct Pair {
     a_socket: Arc<SimDemux>,
     b_socket: Arc<SimDemux>,
     log: Arc<Mutex<Vec<Sent>>>,
+    /// Loses every datagram `b` sends while set.
+    pub(super) b_muted: Arc<std::sync::atomic::AtomicBool>,
     pumps: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -242,34 +376,53 @@ pub(in crate::transport::quic) async fn pair(
     b_addr: SocketAddr,
     a_cap: Option<u64>,
 ) -> Pair {
+    pair_with(network, a_addr, b_addr, a_cap, settings()).await
+}
+
+/// [`pair`] with both endpoints built from `settings`.
+pub(in crate::transport::quic) async fn pair_with(
+    network: &str,
+    a_addr: SocketAddr,
+    b_addr: SocketAddr,
+    a_cap: Option<u64>,
+    settings: QuicSettings,
+) -> Pair {
     let time = VirtualTime::new();
     register_network_time_source(network, time.clone());
     register_address_network(a_addr, network);
     register_address_network(b_addr, network);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let bind = |addr: SocketAddr, cap: Option<EgressCap>| {
-        let time = time.clone();
-        let log = log.clone();
-        async move {
-            let inner = SimulationSocket::bind(addr).await.expect("sim bind");
-            Arc::new(DemuxSocket::wrap(
-                Recording {
-                    inner,
-                    addr,
-                    time,
-                    log,
-                },
-                cap,
-            ))
-        }
-    };
-    let a_socket = bind(a_addr, a_cap.map(|rate| EgressCap::new(rate, time.clone()))).await;
-    let b_socket = bind(b_addr, None).await;
+    let b_muted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bind =
+        |addr: SocketAddr, cap: Option<EgressCap>, muted: Arc<std::sync::atomic::AtomicBool>| {
+            let time = time.clone();
+            let log = log.clone();
+            async move {
+                let inner = SimulationSocket::bind(addr).await.expect("sim bind");
+                Arc::new(DemuxSocket::wrap(
+                    Recording {
+                        inner,
+                        addr,
+                        time,
+                        log,
+                        muted,
+                    },
+                    cap,
+                ))
+            }
+        };
+    let a_socket = bind(
+        a_addr,
+        a_cap.map(|rate| EgressCap::new(rate, time.clone())),
+        Arc::default(),
+    )
+    .await;
+    let b_socket = bind(b_addr, None, b_muted.clone()).await;
     let a_keys = TransportKeypair::new();
     let b_keys = TransportKeypair::new();
-    let a = QuicEndpoint::bind(a_socket.clone(), a_addr, time.clone(), &settings(), &a_keys)
+    let a = QuicEndpoint::bind(a_socket.clone(), a_addr, time.clone(), &settings, &a_keys)
         .expect("endpoint a");
-    let b = QuicEndpoint::bind(b_socket.clone(), b_addr, time.clone(), &settings(), &b_keys)
+    let b = QuicEndpoint::bind(b_socket.clone(), b_addr, time.clone(), &settings, &b_keys)
         .expect("endpoint b");
     let pumps = vec![pump(a_socket.clone()), pump(b_socket.clone())];
     Pair {
@@ -284,11 +437,20 @@ pub(in crate::transport::quic) async fn pair(
         a_socket,
         b_socket,
         log,
+        b_muted,
         pumps,
     }
 }
 
 impl Pair {
+    /// Send `bytes` from `a`'s socket to `b`'s, as a forger on the path would.
+    pub(in crate::transport::quic) async fn inject_from_a(&self, bytes: &[u8]) {
+        self.a_socket
+            .send_to(bytes, self.b_addr)
+            .await
+            .expect("inject");
+    }
+
     fn a_key(&self) -> TransportPublicKey {
         self.a_keys.public().clone()
     }
@@ -339,8 +501,34 @@ impl Pair {
         result
     }
 
-    fn sent(&self) -> Vec<Sent> {
+    pub(in crate::transport::quic) fn sent(&self) -> Vec<Sent> {
         self.log.lock().unwrap().clone()
+    }
+
+    /// A third endpoint on the pair's network and clock, uncapped, at
+    /// `addr`, with its keys. Its pump stops with the pair.
+    pub(in crate::transport::quic) async fn third(
+        &mut self,
+        addr: SocketAddr,
+    ) -> (QuicEndpoint, TransportKeypair) {
+        register_address_network(addr, &self.network);
+        let inner = SimulationSocket::bind(addr).await.expect("sim bind");
+        let socket = Arc::new(DemuxSocket::wrap(
+            Recording {
+                inner,
+                addr,
+                time: self.time.clone(),
+                log: self.log.clone(),
+                muted: Arc::default(),
+            },
+            None,
+        ));
+        let keys = TransportKeypair::new();
+        let endpoint =
+            QuicEndpoint::bind(socket.clone(), addr, self.time.clone(), &settings(), &keys)
+                .expect("third endpoint");
+        self.pumps.push(pump(socket));
+        (endpoint, keys)
     }
 }
 
@@ -355,6 +543,19 @@ pub(super) fn payload(len: usize) -> Vec<u8> {
 
 pub(super) const MIB: usize = 1024 * 1024;
 
+/// The versions `Cargo.lock` locks for the package `name`. Line endings are
+/// normalised, so a checkout with CRLF endings reads the same.
+pub(super) fn locked_versions(name: &str) -> Vec<String> {
+    let lock = include_str!("../../../../../Cargo.lock").replace("\r\n", "\n");
+    let header = format!("[[package]]\nname = \"{name}\"\nversion = \"");
+    lock.match_indices(&header)
+        .map(|(at, _)| {
+            let rest = &lock[at + header.len()..];
+            rest[..rest.find('"').expect("closing quote")].to_owned()
+        })
+        .collect()
+}
+
 /// Two endpoints on the simulated network complete a TLS 1.3 handshake
 /// with Ed25519 raw public keys and move 1 MiB on a unidirectional stream,
 /// on virtual time. Each side sees the other's key, the fixed ALPN, and no
@@ -364,13 +565,8 @@ pub(super) const MIB: usize = 1024 * 1024;
 fn handshake_and_one_mib_stream_on_virtual_time() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-handshake",
-            "10.201.1.1:5000".parse().unwrap(),
-            "10.201.1.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-handshake", net.addr(1), net.addr(2), None).await;
         let data = payload(MIB);
         let (received, client, server) = pair.transfer(data.clone(), Duration::from_secs(60)).await;
         assert_eq!(received.len(), data.len());
@@ -408,10 +604,11 @@ fn handshake_and_one_mib_stream_on_virtual_time() {
                 .inner()
                 .congestion_state()
                 .into_any()
-                .downcast::<super::recycle::AckCounting>()
+                .downcast::<super::recycle::CappedCubic>()
                 .expect("the acknowledgement-counting controller");
+            let gate = controller.gate().expect("Cubic behind the loss gate");
             assert!(
-                controller.wraps::<quinn::congestion::Cubic>(),
+                gate.wraps::<quinn::congestion::Cubic>(),
                 "Cubic congestion control"
             );
         }
@@ -446,13 +643,8 @@ fn handshake_and_one_mib_stream_on_virtual_time() {
 fn a_peer_leaves_the_allow_set_when_its_connection_ends() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-allow-lifecycle",
-            "10.201.13.1:5000".parse().unwrap(),
-            "10.201.13.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-allow-lifecycle", net.addr(1), net.addr(2), None).await;
         let (received, client, server) =
             pair.transfer(payload(1000), Duration::from_secs(60)).await;
         assert_eq!(received.len(), 1000);
@@ -495,13 +687,8 @@ fn a_peer_leaves_the_allow_set_when_its_connection_ends() {
 fn a_client_with_another_alpn_is_refused() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-alpn",
-            "10.201.2.1:5000".parse().unwrap(),
-            "10.201.2.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-alpn", net.addr(1), net.addr(2), None).await;
         let _permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).expect("room");
         let b_peer = PeerKey::of(pair.b_keys.public()).unwrap();
         let mut tls = config::rustls_client_config(
@@ -564,6 +751,8 @@ enum ServerTls {
     Pinned,
     /// With this rustls configuration instead (an impostor's).
     Custom(Box<rustls::ServerConfig>),
+    /// With this QUIC TLS configuration, which may serve several attempts.
+    Shared(Arc<quinn::crypto::rustls::QuicServerConfig>),
 }
 
 /// `client` connects to `server` at `server_addr` with `client_config`,
@@ -585,13 +774,21 @@ async fn attempt(
                 let incoming = server.accept().await.expect("an incoming attempt");
                 match server_tls {
                     ServerTls::Pinned => incoming.establish().await,
-                    ServerTls::Custom(tls) => {
+                    ServerTls::Custom(_) | ServerTls::Shared(_) => {
                         let mut config = (*server.server).clone();
-                        config.crypto = Arc::new(
-                            quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(*tls))
-                                .unwrap(),
-                        );
-                        let connection = incoming.incoming.accept_with(Arc::new(config))?.await?;
+                        config.crypto = match server_tls {
+                            ServerTls::Custom(tls) => Arc::new(
+                                quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(*tls))
+                                    .unwrap(),
+                            ),
+                            ServerTls::Shared(tls) => tls,
+                            ServerTls::Pinned => unreachable!("matched above"),
+                        };
+                        let connection =
+                            super::socket::with_poller_holds(&incoming.cap_holds, || {
+                                incoming.incoming.accept_with(Arc::new(config))
+                            })?
+                            .await?;
                         Ok(QuicConnection::new(
                             connection,
                             incoming.permit,
@@ -627,7 +824,12 @@ fn client_config_presenting(
     server_key: &TransportPublicKey,
 ) -> (quinn::ClientConfig, PeerKey) {
     let peer = PeerKey::of(server_key).unwrap();
-    let tls = config::tls_client_config(key, Arc::new(PinnedServerKey::new(&peer))).unwrap();
+    let tls = config::tls_client_config(
+        key,
+        Arc::new(PinnedServerKey::new(&peer)),
+        config::Alpn::Upgrade,
+    )
+    .unwrap();
     (endpoint.client_config(Arc::new(tls)), peer)
 }
 
@@ -737,13 +939,8 @@ async fn assert_refused(
 fn handshakes_with_the_expected_keys_succeed_both_ways() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-ok",
-            "10.201.21.1:5000".parse().unwrap(),
-            "10.201.21.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-ok", net.addr(1), net.addr(2), None).await;
         for (client, server, client_keys, server_keys, server_addr, client_addr) in [
             (
                 &pair.a,
@@ -804,13 +1001,8 @@ fn handshakes_with_the_expected_keys_succeed_both_ways() {
 fn a_server_without_the_expected_key_is_refused() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-wrong-server",
-            "10.201.22.1:5000".parse().unwrap(),
-            "10.201.22.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-wrong-server", net.addr(1), net.addr(2), None).await;
         let _permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
         let someone_else = TransportKeypair::new();
         let outcome = attempt(
@@ -856,13 +1048,8 @@ fn a_server_without_the_expected_key_is_refused() {
 fn a_client_without_the_expected_key_is_refused() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-wrong-client",
-            "10.201.23.1:5000".parse().unwrap(),
-            "10.201.23.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-wrong-client", net.addr(1), net.addr(2), None).await;
         let someone_else = TransportKeypair::new();
         let _permit = pair
             .b
@@ -894,13 +1081,8 @@ fn a_client_without_the_expected_key_is_refused() {
 fn a_foreign_ed25519_key_is_refused_on_either_side() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-foreign",
-            "10.201.24.1:5000".parse().unwrap(),
-            "10.201.24.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-foreign", net.addr(1), net.addr(2), None).await;
         let _permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
         let foreign = TestIdentity::generate();
         let outcome = attempt(
@@ -952,14 +1134,9 @@ fn a_foreign_ed25519_key_is_refused_on_either_side() {
 fn a_man_in_the_middle_with_its_own_key_fails_both_legs() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-mitm",
-            "10.201.25.1:5000".parse().unwrap(),
-            "10.201.25.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
-        let m_addr: SocketAddr = "10.201.25.3:5000".parse().unwrap();
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-mitm", net.addr(1), net.addr(2), None).await;
+        let m_addr: SocketAddr = net.addr(3);
         register_address_network(m_addr, &pair.network);
         let m_socket = Arc::new(DemuxSocket::wrap(
             SimulationSocket::bind(m_addr).await.unwrap(),
@@ -1063,13 +1240,8 @@ fn a_man_in_the_middle_with_its_own_key_fails_both_legs() {
 fn a_live_attempt_or_connection_keeps_its_address_bound_to_its_key() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-hold",
-            "10.201.27.1:5000".parse().unwrap(),
-            "10.201.27.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-hold", net.addr(1), net.addr(2), None).await;
         let other = TransportKeypair::new();
         let permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
         let (a, b, b_addr, b_key) = (pair.a.clone(), pair.b.clone(), pair.b_addr, pair.b_key());
@@ -1159,13 +1331,8 @@ fn a_live_attempt_or_connection_keeps_its_address_bound_to_its_key() {
 fn an_allowed_address_keeps_its_key_until_released() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-identity-permits",
-            "10.201.26.1:5000".parse().unwrap(),
-            "10.201.26.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-permits", net.addr(1), net.addr(2), None).await;
         let other = TransportKeypair::new();
         let first = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
         let second = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
@@ -1204,7 +1371,7 @@ fn an_allowed_address_keeps_its_key_until_released() {
 #[test]
 fn the_same_seed_gives_the_same_event_trace() {
     bounded(|| async move {
-        async fn run(subnet: u8) -> Vec<(u64, bool, usize, bool)> {
+        async fn run() -> Vec<(u64, bool, usize, bool)> {
             // Let tasks left over from an earlier run (connection drivers
             // closing) finish before seeding, so they cannot draw from this
             // run's seeded RNG.
@@ -1212,9 +1379,9 @@ fn the_same_seed_gives_the_same_event_trace() {
                 tokio::task::yield_now().await;
             }
             let _seed = GlobalRng::seed_guard(SEED);
-            let a_addr: SocketAddr = format!("10.201.{subnet}.1:5000").parse().unwrap();
-            let b_addr: SocketAddr = format!("10.201.{subnet}.2:5000").parse().unwrap();
-            let pair = pair(&format!("quic-determinism-{subnet}"), a_addr, b_addr, None).await;
+            let net = crate::transport::test_net::subnet();
+            let (a_addr, b_addr) = (net.addr(1), net.addr(2));
+            let pair = pair(&format!("quic-determinism-{a_addr}"), a_addr, b_addr, None).await;
             let (received, _client, _server) = pair
                 .transfer(payload(256 * 1024), Duration::from_secs(60))
                 .await;
@@ -1232,8 +1399,8 @@ fn the_same_seed_gives_the_same_event_trace() {
                 })
                 .collect()
         }
-        let first = run(3).await;
-        let second = run(4).await;
+        let first = run().await;
+        let second = run().await;
         assert!(first.len() > 100, "a real transfer was traced");
         assert_eq!(first, second, "the event trace must repeat under one seed");
     })
@@ -1274,13 +1441,8 @@ fn a_bulk_transfer_under_the_egress_cap_stays_within_its_bound() {
         let burst = EgressCap::new(RATE, VirtualTime::new()).burst_bytes();
 
         let _seed = GlobalRng::seed_guard(SEED);
-        let capped = pair(
-            "quic-cap",
-            "10.201.5.1:5000".parse().unwrap(),
-            "10.201.5.2:5000".parse().unwrap(),
-            Some(RATE),
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let capped = pair("quic-cap", net.addr(1), net.addr(2), Some(RATE)).await;
         let (received, _c, _s) = capped
             .transfer(payload(MIB), Duration::from_secs(120))
             .await;
@@ -1305,14 +1467,9 @@ fn a_bulk_transfer_under_the_egress_cap_stays_within_its_bound() {
             "1 MiB took {elapsed_ns} ns at {RATE} B/s"
         );
         drop(capped);
+        let net2 = crate::transport::test_net::subnet();
 
-        let uncapped = pair(
-            "quic-nocap",
-            "10.201.6.1:5000".parse().unwrap(),
-            "10.201.6.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let uncapped = pair("quic-nocap", net2.addr(1), net2.addr(2), None).await;
         let (received, _c, _s) = uncapped
             .transfer(payload(MIB), Duration::from_secs(120))
             .await;
@@ -1505,9 +1662,11 @@ fn pinned_transport_fields(window: u64) -> Vec<(&'static str, String)> {
     vec![
         // Literals, not the constants, so a change to a limit fails here.
         ("max_concurrent_bidi_streams", "0".into()),
-        // The uni value is set from field data (see its doc).
-        ("max_concurrent_uni_streams", "64".into()),
-        ("stream_receive_window", window.to_string()),
+        // Until a path takes data (see INITIAL_UNI_STREAMS); a data path
+        // raises it to MAX_UNI_STREAMS, which is set from field data.
+        ("max_concurrent_uni_streams", "4".into()),
+        // Every stream may use the largest window a data path grows to.
+        ("stream_receive_window", "8388608".into()),
         ("receive_window", window.to_string()),
         ("send_window", window.to_string()),
         ("send_fairness", "true".into()),
@@ -1535,10 +1694,7 @@ fn pinned_transport_fields(window: u64) -> Vec<(&'static str, String)> {
 #[test]
 fn transport_config_pins_every_value() {
     let window = settings().window_bytes();
-    assert_eq!(
-        window, MAX_WINDOW_BYTES,
-        "these settings reach the window cap"
-    );
+    assert_eq!(window, TEST_WINDOW, "the settings' initial window");
     let real = format!(
         "{:?}",
         config::transport_config(&settings(), &RealTime::new())
@@ -1565,6 +1721,7 @@ fn transport_config_pins_every_value() {
     // A simulation's short idle timeout replaces the clock's, on either clock.
     let short = QuicSettings {
         idle_timeout: Some(Duration::from_secs(7)),
+        initial_window: None,
         ..settings()
     };
     for shown in [
@@ -1710,49 +1867,68 @@ fn tls_configs_pin_every_value() {
     assert!(identity.refusing_server_tls().is_ok());
 }
 
-/// The window is 5% of memory split over every connection's receive and
-/// send windows, clamped to [128 KiB, 2 MiB].
+/// A connection starts at the floor window for the node's memory (128 KiB, or
+/// 64 KiB under 2 GiB) unless the settings name one; a data path's windows then
+/// move within the buffer budget (`budget`).
 #[test]
-fn windows_are_a_clamped_share_of_memory() {
+fn the_initial_window_is_the_floor_for_the_memory() {
     const GIB: usize = 1024 * 1024 * 1024;
-    let window = config::connection_window_bytes;
-    // 4 GiB / 20 / (2 * 200) = 536 870 bytes: inside the clamp.
-    assert_eq!(window(4 * GIB, 200), (4 * GIB / 20 / 400) as u64);
-    assert_eq!(window(256 * 1024 * 1024, 200), MIN_WINDOW_BYTES, "floor");
-    assert_eq!(window(64 * GIB, 4), MAX_WINDOW_BYTES, "ceiling");
+    let at = |memory_limit, initial_window| {
+        QuicSettings {
+            memory_limit,
+            idle_timeout: None,
+            initial_window,
+            rate_limit: Default::default(),
+        }
+        .window_bytes()
+    };
+    assert_eq!(at(GIB, None), 64 * 1024, "under 2 GiB");
+    assert_eq!(at(2 * GIB, None), 128 * 1024);
     assert_eq!(
-        window(GIB, 0),
-        MAX_WINDOW_BYTES,
-        "zero connections does not divide by zero"
+        at(64 * GIB, None),
+        128 * 1024,
+        "the floor, whatever the memory"
     );
+    assert_eq!(at(GIB, Some(300_000)), 300_000, "named in the settings");
+    let start = |initial_window| {
+        QuicSettings {
+            memory_limit: 2 * GIB,
+            idle_timeout: None,
+            initial_window,
+            rate_limit: Default::default(),
+        }
+        .initial_receive_window()
+    };
+    assert_eq!(
+        start(None),
+        16 * 1024,
+        "a connection starts below the floor"
+    );
+    assert_eq!(start(Some(300_000)), 300_000, "named in the settings");
 }
 
-/// The connection receive window, the stream receive window and the send
-/// window are at most `MAX_INBOUND_STREAM_BYTES_PER_CONNECTION` (read from
-/// the constant, not copied) at every memory limit and connection count, the
-/// stream window is at most the connection window, and the transport
-/// configuration quinn is given carries exactly those values. The cap does
-/// not bind with today's 2 MiB clamp, so this guards only a future change of
-/// the window constants. It says nothing about a connection's total memory,
-/// which is not accounted (see `config::connection_window_bytes`).
+/// The connection receive window and the send window are the initial window,
+/// the stream receive window is the largest window a data path grows to, and
+/// none is above `MAX_INBOUND_STREAM_BYTES_PER_CONNECTION` (read from the
+/// constant, not copied), at every memory limit; the transport configuration
+/// quinn is given carries exactly those values. The cap does not bind with
+/// today's 8 MiB largest window, so this guards only a future change of the
+/// window constants.
 #[test]
 fn windows_never_exceed_the_reassembly_allowance() {
     use crate::transport::peer_connection::streaming::MAX_INBOUND_STREAM_BYTES_PER_CONNECTION as CAP;
     const MIB: usize = 1024 * 1024;
     let limits = [0, MIB, 256 * MIB, 1024 * MIB, 64 * 1024 * MIB, usize::MAX];
-    let connections = [0, 1, 4, 200, 10_000];
     for &memory_limit in &limits {
-        for &max_connections in &connections {
+        for initial_window in [None, Some(u64::MAX)] {
             let settings = QuicSettings {
-                max_connections,
                 memory_limit,
                 idle_timeout: None,
+                initial_window,
+                rate_limit: Default::default(),
             };
             let window = settings.window_bytes();
-            assert!(
-                window <= CAP,
-                "{memory_limit} B / {max_connections} connections: window {window} > {CAP}"
-            );
+            assert!(window <= CAP, "{memory_limit} B: window {window} > {CAP}");
             let debug = format!(
                 "{:?}",
                 config::transport_config(&settings, &VirtualTime::new())
@@ -1763,18 +1939,24 @@ fn windows_never_exceed_the_reassembly_allowance() {
                 field("receive_window"),
                 field("send_window"),
             );
-            assert_eq!((stream, connection, send), (window, window, window));
-            assert!(stream <= connection && connection <= CAP && send <= CAP);
+            assert_eq!(
+                (connection, send),
+                (settings.initial_receive_window(), window)
+            );
+            assert!(connection <= window);
+            assert_eq!(stream, config::stream_window());
+            assert!(stream <= CAP && connection <= CAP && send <= CAP);
         }
     }
 }
 
-/// `transport-quic` values: unset and `off` are off, `shadow` and `prefer`
-/// (any case) are themselves, and anything else is off, never an error, so a value a later
-/// release adds cannot stop this binary from starting.
+/// `transport-quic` values: unset is the platform default, `off` is off,
+/// `shadow` and `prefer` (any case) are themselves, and anything else is off,
+/// never an error, so a value a later release adds cannot stop this binary from
+/// starting.
 #[test]
 fn transport_quic_values_and_unknown_ones() {
-    assert_eq!(QuicMode::from_config_value(None), QuicMode::Off);
+    assert_eq!(QuicMode::from_config_value(None), QuicMode::default_mode());
     assert_eq!(QuicMode::from_config_value(Some("off")), QuicMode::Off);
     assert_eq!(
         QuicMode::from_config_value(Some("prefer")),
@@ -1794,7 +1976,21 @@ fn transport_quic_values_and_unknown_ones() {
     );
     assert_eq!(QuicMode::from_config_value(Some("force")), QuicMode::Off);
     assert_eq!(QuicMode::from_config_value(Some("")), QuicMode::Off);
-    assert_eq!(QuicMode::default(), QuicMode::Off);
+    assert_eq!(QuicMode::default(), QuicMode::default_mode());
+    // Prefer on every platform, not only the three that ship binaries.
+    assert_eq!(QuicMode::from_config_value(None), QuicMode::Prefer);
+}
+
+/// The default is `prefer` on every platform, not only the three that ship
+/// binaries. A test, not a const assertion, so the emergency-stop release
+/// (docs/RELEASING.md) can change this test alongside `default_mode` without
+/// a compile error. It runs on the host only, so a `cfg` that brought `off`
+/// back for another platform is not seen by it on a Linux host.
+#[test]
+fn the_default_mode_is_prefer() {
+    assert_eq!(QuicMode::default_mode(), QuicMode::Prefer);
+    assert_eq!(QuicMode::from_config_value(None), QuicMode::Prefer);
+    assert!(QuicMode::default_mode().builds_endpoint());
 }
 
 /// The socket sends one datagram per transmit and receives one per call.
@@ -1813,7 +2009,8 @@ fn the_socket_never_batches() {
         .unwrap();
     rt.block_on(async {
         let network = "quic-segments";
-        let addr: SocketAddr = "10.201.7.1:5000".parse().unwrap();
+        let net = crate::transport::test_net::subnet();
+        let addr: SocketAddr = net.addr(1);
         register_network_time_source(network, VirtualTime::new());
         register_address_network(addr, network);
         let demux = Arc::new(DemuxSocket::wrap(
@@ -1905,7 +2102,7 @@ fn the_transport_builds_an_endpoint_only_with_the_key_on() {
                 port,
                 false,
                 UdpTransportConfig {
-                    quic,
+                    quic: quic.clone(),
                     ..UdpTransportConfig::default()
                 },
             )
@@ -2055,10 +2252,11 @@ fn a_sent_datagram_is_charged_once() {
     use crate::transport::metrics::EgressDecision;
     use quinn::AsyncUdpSocket;
     let time = VirtualTime::new();
-    let local: SocketAddr = "10.201.8.1:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
     let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((1_000_000, &time)));
-    let target_v4: SocketAddr = "10.201.8.2:5000".parse().unwrap();
-    let mapped = SocketAddr::new(Ipv4Addr::new(10, 201, 8, 2).to_ipv6_mapped().into(), 5000);
+    let target_v4: SocketAddr = net.addr(2);
+    let mapped = SocketAddr::new(net.ip(2).to_ipv6_mapped().into(), 5000);
     socket.try_send(&transmit(&[0xC0; 1000], mapped)).unwrap();
     let stats = demux.egress_cap().unwrap().stats();
     assert_eq!(stats.bytes, 1000);
@@ -2070,40 +2268,125 @@ fn a_sent_datagram_is_charged_once() {
     );
 }
 
-/// #5940 step M6: a connection that ends while the egress cap holds its
-/// transmit leaves its poller held, because quinn keeps the poller until
-/// the connection's last handle goes and never polls it again. Such a hold
-/// stops pausing the acknowledgement watch once it has gone
-/// `cap_hold_validity` of the cap's rate with no new hold event, and the
-/// watch then runs and closes as usual.
+/// `with_poller_holds` puts back the slot it found, after a panic in its
+/// closure and after a nested call, so no later poller takes a stale record
+/// and an outer call keeps its own.
+#[test]
+fn with_poller_holds_puts_the_slot_back() {
+    use super::socket::{CapHolds, next_poller_holds, with_poller_holds};
+    let outer = Arc::new(CapHolds::new(None));
+    let inner = Arc::new(CapHolds::new(None));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_poller_holds(&outer, || panic!("test: a connect that panics"))
+    }));
+    assert!(panicked.is_err());
+    assert!(next_poller_holds().is_none(), "cleared after a panic");
+    with_poller_holds(&outer, || {
+        with_poller_holds(&inner, || {
+            assert!(Arc::ptr_eq(&next_poller_holds().unwrap(), &inner));
+        });
+        assert!(
+            Arc::ptr_eq(&next_poller_holds().expect("the outer record"), &outer),
+            "the nested call put the outer record back"
+        );
+    });
+    assert!(next_poller_holds().is_none());
+}
+
+/// GRO stays off: quinn copies a GRO batch into one allocation and splits
+/// it (`quinn/src/endpoint.rs`), so with GRO a 1-byte STREAM chunk could keep
+/// a whole batch (up to about 64 KiB) alive; the inbound reader's memory
+/// accounting assumes one datagram per allocation.
+#[test]
+fn the_quic_socket_receives_one_datagram_per_allocation() {
+    use quinn::AsyncUdpSocket;
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    let (socket, _demux) = scripted(local, SendMode::Send, Vec::new(), Some((1_000_000, &time)));
+    assert_eq!(socket.max_receive_segments(), 1);
+}
+
+/// A poller built outside `with_poller_holds` (quinn 0.11.12 builds one only
+/// on a rebind, which needs migration, which is off) is counted on its own
+/// socket's template record, where a test can see it, and one built inside
+/// is not. The count is per socket, so a test asserting 0 for its endpoints
+/// is not moved by another test's pollers in the same process.
+#[test]
+fn a_poller_built_without_a_record_is_counted_on_its_socket() {
+    use quinn::AsyncUdpSocket;
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    let (socket, _demux) = scripted(local, SendMode::Send, Vec::new(), Some((1_000_000, &time)));
+    let (other, _other_demux) = scripted(
+        net.addr(2),
+        SendMode::Send,
+        Vec::new(),
+        Some((1_000_000, &time)),
+    );
+    let holds = Arc::new(socket.cap_holds().like());
+    let _inside = super::socket::with_poller_holds(&holds, || socket.clone().create_io_poller());
+    assert_eq!(socket.cap_holds().fallback_pollers(), 0);
+    let _outside = socket.clone().create_io_poller();
+    assert_eq!(socket.cap_holds().fallback_pollers(), 1, "counted");
+    assert_eq!(
+        other.cap_holds().fallback_pollers(),
+        0,
+        "another socket's count is its own"
+    );
+}
+
+/// #5940 step M6, holds per connection since #6128: a poller's hold is
+/// counted in its own connection's record only (`socket::with_poller_holds`),
+/// so another connection's watch, stall count and send gaps never see it.
+/// And a connection that ends while the egress cap holds its transmit leaves
+/// its poller held, because quinn keeps the poller until the connection's
+/// last handle goes and never polls it again. Such a hold stops counting
+/// once it has gone `cap_hold_validity` of the cap's rate with no new hold
+/// event, and a watch on that record then runs and closes as usual.
 #[test]
 fn a_hold_left_by_an_ended_connection_stops_pausing_the_ack_watch() {
     use super::recycle::{ACK_WATCH_TICK, ACK_WATCH_WINDOW, AckSample, AckWatch};
     use quinn::AsyncUdpSocket;
     use std::task::Context;
     let time = VirtualTime::new();
-    let local: SocketAddr = "10.201.40.1:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
     let rate = 1_000_000;
     let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((rate, &time)));
     let cap = demux.egress_cap().unwrap();
     cap.charge_unpaced(cap.burst_bytes() as usize);
-    let holds = socket.cap_holds();
+    let holds = Arc::new(socket.cap_holds().like());
+    let other = Arc::new(socket.cap_holds().like());
     // The connection's poller waits for the cap, then the connection ends
     // and nothing polls the poller again, but a handle keeps it.
-    let mut poller = socket.clone().create_io_poller();
+    let mut poller = super::socket::with_poller_holds(&holds, || socket.clone().create_io_poller());
+    let _other_poller =
+        super::socket::with_poller_holds(&other, || socket.clone().create_io_poller());
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
     let held = holds.read();
     assert!(held.held_now);
     assert_eq!(held.validity, super::socket::cap_hold_validity(rate));
+    let elsewhere = other.read();
+    assert!(
+        !elsewhere.held_now && elsewhere.holds == 0,
+        "another connection's record sees no hold"
+    );
+    assert_eq!(
+        socket.cap_holds().read().holds,
+        0,
+        "the template is never counted"
+    );
 
-    // Another path's watch: a send every tick, the peer sending every tick
+    // A watch on that record: a send every tick, the peer sending every tick
     // and acknowledging nothing.
     let record = Arc::default();
     let tick = ACK_WATCH_TICK.as_secs();
     let sample = |t: u64| AckSample::synthetic(&record, 5, 5, 0, 10 + t, 100 + t, holds.read());
-    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0));
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample(0), false);
     let closed = (1..=200u64)
         .find(|t| watch.observe(t * tick * 1_000_000_000, sample(*t)))
         .map(|t| Duration::from_secs(t * tick));
@@ -2127,11 +2410,132 @@ fn a_hold_left_by_an_ended_connection_stops_pausing_the_ack_watch() {
     );
 }
 
+/// Disabling the egress cap live while a `QuicPoller` is held wakes the poller,
+/// clears its `AdmissionWaiter`, releases the recorded hold, and admits writes
+/// immediately; re-enabling the cap later works cleanly with the cleared waiter.
+#[test]
+fn disabling_cap_while_quic_poller_is_held_wakes_and_releases_hold() {
+    use quinn::AsyncUdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake};
+
+    struct FlagWaker(AtomicBool);
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    // 10 KB/s: refilling one 1 200-byte datagram takes 120 ms, well past the
+    // 25 ms advance below so the wakeup MUST come from `set_rate(0)`, not timer expiry.
+    let rate = 10_000;
+    let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((rate, &time)));
+    let cap = demux.egress_cap_handle().expect("cap handle").clone();
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+
+    let holds = Arc::new(socket.cap_holds().like());
+    let mut poller = super::socket::with_poller_holds(&holds, || socket.clone().create_io_poller());
+
+    let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+    let waker = std::task::Waker::from(flag.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+    let held_before = holds.read();
+    assert!(held_before.held_now, "poller must be recorded as held");
+    assert!(
+        held_before.validity > Duration::ZERO,
+        "enabled cap must report non-zero hold validity"
+    );
+    assert!(!flag.0.load(Ordering::Acquire));
+
+    time.advance(Duration::from_millis(25));
+    assert!(
+        !flag.0.load(Ordering::Acquire),
+        "25 ms is well below the 120 ms refill timer, so poller must still be asleep"
+    );
+    cap.set_rate(0);
+    assert!(
+        flag.0.load(Ordering::Acquire),
+        "disabling the cap must wake the held QuicPoller"
+    );
+    assert!(demux.egress_cap().is_none());
+
+    assert!(
+        poller.as_mut().poll_writable(&mut cx).is_ready(),
+        "disabled cap must admit QuicPoller immediately"
+    );
+    let released = holds.read();
+    assert!(!released.held_now, "hold must be cleared on disable");
+    assert_eq!(released.validity, Duration::ZERO);
+    assert_eq!(holds.held_time(), Duration::from_millis(25));
+
+    // Re-enabling the cap after waiter.clear() must enforce pacing again.
+    cap.set_rate(rate);
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+    assert!(
+        poller.as_mut().poll_writable(&mut cx).is_pending(),
+        "re-enabled drained cap must hold the poller cleanly"
+    );
+    let held_after = holds.read();
+    assert!(held_after.held_now);
+    assert!(held_after.validity > Duration::ZERO);
+}
+
+/// Recycle guard 2 per connection: while the egress cap holds one
+/// connection's transmit, another connection's acknowledgement watch, reading
+/// its own record, is not paused, and closes a peer that sends and
+/// acknowledges nothing within the window, as it would on an uncapped node.
+/// With one node-wide record, as before, it saw the hold and never closed.
+#[test]
+fn a_held_connection_does_not_pause_another_connections_ack_watch() {
+    use super::recycle::{ACK_WATCH_TICK, ACK_WATCH_WINDOW, AckSample, AckWatch};
+    use quinn::AsyncUdpSocket;
+    use std::task::Context;
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    let rate = 1_000_000;
+    let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((rate, &time)));
+    let cap = demux.egress_cap().unwrap();
+    cap.charge_unpaced(cap.burst_bytes() as usize);
+    let held = Arc::new(socket.cap_holds().like());
+    let other = Arc::new(socket.cap_holds().like());
+    let mut held_poller =
+        super::socket::with_poller_holds(&held, || socket.clone().create_io_poller());
+    let _other_poller =
+        super::socket::with_poller_holds(&other, || socket.clone().create_io_poller());
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let record = Arc::default();
+    let tick = ACK_WATCH_TICK.as_secs();
+    let sample_other =
+        |t: u64| AckSample::synthetic(&record, 5, 5, 0, 10 + t, 100 + t, other.read());
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, sample_other(0), false);
+    let closed = (1..=50u64).find(|t| {
+        // The held connection's poller is polled every tick and still waits.
+        assert!(held_poller.as_mut().poll_writable(&mut cx).is_pending());
+        assert!(held.read().held_now, "premise: the cap holds a transmit");
+        watch.observe(t * tick * 1_000_000_000, sample_other(*t))
+    });
+    let closed = Duration::from_secs(closed.expect("the other watch closed") * tick);
+    assert!(
+        closed <= ACK_WATCH_WINDOW + 2 * ACK_WATCH_TICK,
+        "closed at {closed:?}"
+    );
+}
+
 /// #5940 step M6: `socket::cap_hold_validity`, without its margin, bounds
 /// the longest wait the real cap gives a QUIC transmit before its poller is
-/// polled again: with the cap at its deepest debt (`DEBT_LIMIT`) and the
-/// most waiters it queues (`MAX_ADMISSION_WAKERS`), the last waiter's timer
-/// is no later than that.
+/// polled again: with the cap at its deepest debt (`DEBT_LIMIT`) and 500
+/// more waiters queued than it holds wakers for (`MAX_ADMISSION_WAKERS`),
+/// the last waiter's timer is no later than that.
 #[test]
 fn cap_hold_validity_bounds_the_longest_admission_wait() {
     use super::socket::{CAP_HOLD_VALIDITY_MARGIN, cap_hold_validity};
@@ -2145,7 +2549,9 @@ fn cap_hold_validity_bounds_the_longest_admission_wait() {
         // Past the debt limit: the rest is forgiven.
         let deepest = cap.burst_bytes() + 2 * rate * DEBT_LIMIT.as_secs();
         cap.charge_unpaced(deepest as usize);
-        let mut waiters: Vec<AdmissionWaiter> = (0..MAX_ADMISSION_WAKERS)
+        // More than the queue holds wakers for: the queue keeps every place,
+        // and the stagger counts at most `MAX_ADMISSION_WAKERS` ahead.
+        let mut waiters: Vec<AdmissionWaiter> = (0..MAX_ADMISSION_WAKERS + 500)
             .map(|_| AdmissionWaiter::default())
             .collect();
         for waiter in &mut waiters {
@@ -2176,12 +2582,13 @@ fn a_cap_short_of_the_datagram_is_would_block() {
     use quinn::AsyncUdpSocket;
     use std::task::Context;
     let time = VirtualTime::new();
-    let local: SocketAddr = "10.201.9.1:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
     let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((1_000_000, &time)));
     let cap = demux.egress_cap().unwrap();
     cap.charge_unpaced(cap.burst_bytes() as usize);
     let level = cap.level_bytes();
-    let target: SocketAddr = "10.201.9.2:5000".parse().unwrap();
+    let target: SocketAddr = net.addr(2);
     let err = socket
         .try_send(&transmit(&[0xC0; 1200], target))
         .unwrap_err();
@@ -2190,7 +2597,9 @@ fn a_cap_short_of_the_datagram_is_would_block() {
     assert_eq!(cap.level_bytes(), level, "nothing was charged");
     assert_eq!(socket.send_refused(), 1, "a cap refusal is counted");
 
-    let mut poller = socket.clone().create_io_poller();
+    let mut poller = super::socket::with_poller_holds(&Arc::new(socket.cap_holds().like()), || {
+        socket.clone().create_io_poller()
+    });
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
@@ -2205,7 +2614,8 @@ fn a_cap_short_of_the_datagram_is_would_block() {
 fn a_full_socket_buffer_is_would_block_and_returns_the_take() {
     use quinn::AsyncUdpSocket;
     let time = VirtualTime::new();
-    let local: SocketAddr = "10.201.10.1:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
     let (socket, demux) = scripted(
         local,
         SendMode::WouldBlock,
@@ -2215,10 +2625,7 @@ fn a_full_socket_buffer_is_would_block_and_returns_the_take() {
     let cap = demux.egress_cap().unwrap();
     let level = cap.level_bytes();
     let err = socket
-        .try_send(&transmit(
-            &[0xC0; 1200],
-            "10.201.10.2:5000".parse().unwrap(),
-        ))
+        .try_send(&transmit(&[0xC0; 1200], net.addr(2)))
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(cap.level_bytes(), level, "the take came back");
@@ -2233,9 +2640,10 @@ fn a_full_socket_buffer_is_would_block_and_returns_the_take() {
 fn a_failed_send_is_counted_and_swallowed() {
     use quinn::AsyncUdpSocket;
     let time = VirtualTime::new();
-    let target: SocketAddr = "10.201.11.2:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let target: SocketAddr = net.addr(2);
     for cap in [Some((1_000_000, &time)), None] {
-        let local: SocketAddr = "10.201.11.1:5000".parse().unwrap();
+        let local: SocketAddr = net.addr(1);
         let (socket, demux) = scripted(local, SendMode::Fail, Vec::new(), cap);
         socket.try_send(&transmit(&[0xC0; 900], target)).unwrap();
         socket.try_send(&transmit(&[0xC0; 900], target)).unwrap();
@@ -2255,10 +2663,11 @@ async fn received_ipv4_sources_are_mapped_on_an_ipv6_socket() {
     use quinn::AsyncUdpSocket;
     use std::io::IoSliceMut;
     use std::task::{Context, Poll};
-    let from: SocketAddr = "10.201.12.2:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let from: SocketAddr = net.addr(2);
     let datagram = vec![0xC1, 7, 7, 7];
-    for local in ["[::]:5000", "10.201.12.1:5000"] {
-        let local: SocketAddr = local.parse().unwrap();
+    let any_v6: SocketAddr = "[::]:5000".parse().unwrap();
+    for local in [any_v6, net.addr(1)] {
         let (socket, demux) = scripted(local, SendMode::Send, vec![(datagram.clone(), from)], None);
         let _permit = demux.allow_quic_source(from).unwrap();
         let mut buf = vec![0u8; MAX_RECV_PACKET_SIZE];
@@ -2273,7 +2682,7 @@ async fn received_ipv4_sources_are_mapped_on_an_ipv6_socket() {
             panic!("one datagram is ready");
         };
         let expected = if local.is_ipv6() {
-            SocketAddr::new(Ipv4Addr::new(10, 201, 12, 2).to_ipv6_mapped().into(), 5000)
+            SocketAddr::new(net.ip(2).to_ipv6_mapped().into(), 5000)
         } else {
             from
         };
@@ -2325,12 +2734,12 @@ fn a_short_header_packet_with_a_forged_id_gets_no_reply() {
         let mut valid = super::cid::MacConnectionIdGenerator::new(key)
             .generate_cid()
             .to_vec();
-        for (subnet, forged) in [(14u8, false), (15, true)] {
-            let network = format!("quic-forged-cid-{subnet}");
+        for forged in [false, true] {
+            let network = format!("quic-forged-cid-{forged}");
             let time = VirtualTime::new();
             register_network_time_source(&network, time.clone());
-            let endpoint_addr: SocketAddr = format!("10.201.{subnet}.1:5000").parse().unwrap();
-            let prober_addr: SocketAddr = format!("10.201.{subnet}.2:5000").parse().unwrap();
+            let net = crate::transport::test_net::subnet();
+            let (endpoint_addr, prober_addr) = (net.addr(1), net.addr(2));
             register_address_network(endpoint_addr, &network);
             register_address_network(prober_addr, &network);
             let socket = Arc::new(DemuxSocket::wrap(
@@ -2381,13 +2790,8 @@ fn a_short_header_packet_with_a_forged_id_gets_no_reply() {
 fn an_idle_timeout_releases_the_allow_set() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-idle",
-            "10.201.16.1:5000".parse().unwrap(),
-            "10.201.16.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-idle", net.addr(1), net.addr(2), None).await;
         let (_, client, server) = pair.transfer(payload(1000), Duration::from_secs(60)).await;
         pair.pumps[1].abort();
         let (c, s) = (client.inner().clone(), server.inner().clone());
@@ -2418,13 +2822,8 @@ fn an_idle_timeout_releases_the_allow_set() {
 fn closing_an_endpoint_releases_the_allow_set() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-endpoint-close",
-            "10.201.17.1:5000".parse().unwrap(),
-            "10.201.17.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-endpoint-close", net.addr(1), net.addr(2), None).await;
         let (_, client, server) = pair.transfer(payload(1000), Duration::from_secs(60)).await;
         pair.a
             .endpoint
@@ -2455,20 +2854,13 @@ fn closing_an_endpoint_releases_the_allow_set() {
 fn connect_with_a_full_allow_set_fails_and_leaks_nothing() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-allow-full",
-            "10.201.18.1:5000".parse().unwrap(),
-            "10.201.18.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-allow-full", net.addr(1), net.addr(2), None).await;
         let max = crate::transport::demux::QUIC_ALLOWED_SOURCES_MAX;
+        // Allow-set entries only: never bound, sent to, or read from a log.
+        let filler = |i: usize| SocketAddr::from(([10, 251, (i >> 8) as u8, i as u8], 1)); // test_net: exempt (allow-set filler)
         let fillers: Vec<_> = (0..max)
-            .map(|i| {
-                pair.a_socket
-                    .allow_quic_source(SocketAddr::from(([10, 251, (i >> 8) as u8, i as u8], 1)))
-                    .expect("room")
-            })
+            .map(|i| pair.a_socket.allow_quic_source(filler(i)).expect("room"))
             .collect();
         let result = pair.a.connect(pair.b_addr, &pair.b_key()).await;
         assert!(
@@ -2495,13 +2887,8 @@ fn connect_with_a_full_allow_set_fails_and_leaks_nothing() {
 fn accept_ignores_an_attempt_whose_source_was_released() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-accept-released",
-            "10.201.19.1:5000".parse().unwrap(),
-            "10.201.19.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-accept-released", net.addr(1), net.addr(2), None).await;
         let permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
         let a = pair.a.clone();
         let (b_addr, b_key) = (pair.b_addr, pair.b_key());
@@ -2545,7 +2932,8 @@ fn accept_ignores_an_attempt_whose_source_was_released() {
 fn a_failed_bind_leaves_the_node_running_without_quic() {
     bounded(|| async move {
         let network = "quic-bind-twice";
-        let addr: SocketAddr = "10.201.20.1:5000".parse().unwrap();
+        let net = crate::transport::test_net::subnet();
+        let addr: SocketAddr = net.addr(1);
         let time = VirtualTime::new();
         register_network_time_source(network, time.clone());
         register_address_network(addr, network);
@@ -2586,13 +2974,8 @@ fn close_codes_reach_the_peer() {
         use crate::transport::metrics::{QuicCloseCode, TRANSPORT_METRICS};
         use crate::transport::{QuicErrorKind, QuicRefusal};
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-close-codes",
-            "10.201.30.1:5000".parse().unwrap(),
-            "10.201.30.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-close-codes", net.addr(1), net.addr(2), None).await;
         let expected = |code: QuicCloseCode| match code {
             QuicCloseCode::NodeDroppedPeer => QuicErrorKind::ConnectionLost,
             QuicCloseCode::Downgrade
@@ -2603,6 +2986,21 @@ fn close_codes_reach_the_peer() {
             },
             QuicCloseCode::IdentityMismatch => QuicErrorKind::Refused {
                 reason: QuicRefusal::IdentityMismatch,
+            },
+            QuicCloseCode::SessionEnded => QuicErrorKind::Refused {
+                reason: QuicRefusal::SessionEnded,
+            },
+            QuicCloseCode::RecycleForData => QuicErrorKind::Refused {
+                reason: QuicRefusal::RecycleForData,
+            },
+            QuicCloseCode::OverBudget => QuicErrorKind::Refused {
+                reason: QuicRefusal::OverBudget,
+            },
+            QuicCloseCode::VersionIncompatible => QuicErrorKind::Refused {
+                reason: QuicRefusal::VersionIncompatible,
+            },
+            QuicCloseCode::HelloRefused => QuicErrorKind::Refused {
+                reason: QuicRefusal::HelloRefused,
             },
         };
         let mut sent_by_a = Vec::new();
@@ -2691,6 +3089,45 @@ fn close_codes_reach_the_peer() {
     });
 }
 
+/// A close with a reason of the caller's own reaches the peer with that
+/// reason, and counts once by its code like any close.
+#[test]
+fn a_close_with_a_reason_carries_it_to_the_peer() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-close-reason", net.addr(1), net.addr(2), None).await;
+        let (_, client, server) = pair.transfer(payload(100), Duration::from_secs(60)).await;
+        let version = [0, 2, 0, 160, 0, 2, 0, 150];
+        assert!(
+            client
+                .closer()
+                .close_with_reason(QuicCloseCode::VersionIncompatible, &version)
+        );
+        assert!(
+            !client.closer().close(QuicCloseCode::Downgrade),
+            "closed once"
+        );
+        let seen = server.inner().clone();
+        let error = drive(&pair.time, Duration::from_secs(60), async move {
+            seen.closed().await
+        })
+        .await;
+        let quinn::ConnectionError::ApplicationClosed(close) = &error else {
+            panic!("the peer saw {error:?}");
+        };
+        assert_eq!(
+            close.error_code.into_inner(),
+            u64::from(error::close_code::VERSION_INCOMPATIBLE)
+        );
+        assert_eq!(&close.reason[..], &version[..]);
+        assert_eq!(
+            TRANSPORT_METRICS.quic_close_sent_to(pair.b_addr),
+            vec![QuicCloseCode::VersionIncompatible]
+        );
+    });
+}
+
 /// When the endpoint driver dies while the node holds the endpoint (here a
 /// receive error, as from a socket that fails for good), the endpoint's
 /// availability turns `Down` and the death is counted once. Nothing stops:
@@ -2704,13 +3141,8 @@ fn endpoint_death_turns_quic_off_without_stopping_the_node() {
         use crate::transport::QuicErrorKind;
         use crate::transport::metrics::TRANSPORT_METRICS;
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-endpoint-death",
-            "10.201.31.1:5000".parse().unwrap(),
-            "10.201.31.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-endpoint-death", net.addr(1), net.addr(2), None).await;
         let (_, client, _server) = pair.transfer(payload(100), Duration::from_secs(60)).await;
         let mut availability = pair.a.availability();
         assert_eq!(availability.get(), QuicAvailability::Up);
@@ -2803,10 +3235,7 @@ fn endpoint_death_turns_quic_off_without_stopping_the_node() {
         // Dropping every handle afterwards counts nothing more.
         drop(client);
         drop(pair);
-        assert_eq!(
-            TRANSPORT_METRICS.quic_endpoint_down_at("10.201.31.1:5000".parse().unwrap()),
-            1
-        );
+        assert_eq!(TRANSPORT_METRICS.quic_endpoint_down_at(net.addr(1)), 1);
         wait.abort();
     });
 }
@@ -2823,7 +3252,8 @@ fn dropping_the_endpoint_is_not_a_death() {
         use crate::node::background_task_monitor::BackgroundTaskMonitor;
         use crate::transport::metrics::TRANSPORT_METRICS;
         let network = "quic-endpoint-drop";
-        let addr: SocketAddr = "10.201.32.1:5000".parse().unwrap();
+        let net = crate::transport::test_net::subnet();
+        let addr: SocketAddr = net.addr(1);
         let time = VirtualTime::new();
         register_network_time_source(network, time.clone());
         register_address_network(addr, network);
@@ -2892,13 +3322,8 @@ fn a_full_accept_queue_ignores_and_counts_the_attempt() {
     bounded(|| async move {
         use crate::node::background_task_monitor::BackgroundTaskMonitor;
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-accept-full",
-            "10.201.33.1:5000".parse().unwrap(),
-            "10.201.33.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-accept-full", net.addr(1), net.addr(2), None).await;
         let _permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
         let monitor = BackgroundTaskMonitor::new();
         // Room for one attempt, never taken.
@@ -2942,8 +3367,9 @@ fn the_transport_reports_quic_availability() {
         let network = "quic-transport-availability";
         let time = VirtualTime::new();
         register_network_time_source(network, time.clone());
+        let net = crate::transport::test_net::subnet();
         for (port, quic) in [(5000, None), (5001, Some(settings()))] {
-            let local = SocketAddr::from(([10, 201, 34, 1], port));
+            let local = net.addr_port(1, port);
             register_address_network(local, network);
             let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
                 crate::transport::TransportKeypair::new(),
@@ -2951,7 +3377,7 @@ fn the_transport_reports_quic_availability() {
                 port,
                 false,
                 UdpTransportConfig {
-                    quic,
+                    quic: quic.clone(),
                     ..UdpTransportConfig::default()
                 },
             )
@@ -2982,12 +3408,285 @@ fn the_transport_reports_quic_availability() {
         }
         for port in [5000, 5001] {
             crate::transport::in_memory_socket::unregister_address_network(
-                &SocketAddr::from(([10, 201, 34, 1], port)),
+                &net.addr_port(1, port),
                 network,
             );
         }
         unregister_network_time_source(network);
     })
+}
+
+/// #6272: a node that does not exit for its supervisor, with endpoint
+/// rebuilding on, builds a new endpoint on its socket after the first dies,
+/// and the node reads `Up` again. A supervised node never rebuilds: its
+/// endpoint's death stays `Down` and still ends its listener with
+/// `QuicEndpointDown`. With rebuilding off (`ENDPOINT_REBUILD`, the shipped
+/// value) nothing changes: no rebuild task, and `Down` stays. On simulation
+/// sockets, with the clock moved by hand past many backoff waits.
+#[test]
+fn only_an_unsupervised_node_with_rebuilding_on_rebuilds_its_endpoint() {
+    bounded(|| async move {
+        use crate::node::background_task_monitor::BackgroundTaskMonitor;
+        use crate::transport::ListenerExit;
+        use crate::transport::connection_handler::{
+            UdpTransportConfig, bind_udp_listener, gateway_quic_restart, listener_liveness,
+        };
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Case {
+            Unsupervised,
+            Supervised,
+            Off,
+        }
+        let network = "quic-endpoint-rebuild";
+        let time = VirtualTime::new();
+        let _clock = Registration::time_source(network, time.clone());
+        let trace = crate::transport::in_memory_socket::quic_upgrade_trace(network);
+        let net = crate::transport::test_net::subnet();
+        for (port, case) in [
+            (5000, Case::Unsupervised),
+            (5001, Case::Supervised),
+            (5002, Case::Off),
+        ] {
+            let local = net.addr_port(1, port);
+            let _registered = Registration::address(local, network);
+            if case != Case::Off {
+                trace.rebuild_endpoint(local);
+            }
+            if case == Case::Supervised {
+                trace.supervise(local);
+            }
+            let monitor = BackgroundTaskMonitor::new();
+            let registrar = monitor.late_registrar();
+            let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+                crate::transport::TransportKeypair::new(),
+                local.ip(),
+                port,
+                false,
+                UdpTransportConfig {
+                    quic: Some(settings()),
+                    task_registrar: Some(registrar.clone()),
+                    ..UdpTransportConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+            let rebuilds = case == Case::Unsupervised;
+            // A rebuilding node's monitor watches the rebuild loop, which
+            // owns the accept loop; every other node's watches the accept
+            // loop itself.
+            let expected: &[&str] = if rebuilds {
+                &["quic_endpoint_rebuild"]
+            } else {
+                &["quic_accept_loop"]
+            };
+            assert_eq!(registrar.registered(), expected, "{case:?}");
+            let first = outbound.quic_endpoint().expect("an endpoint").clone();
+            let mut availability = outbound.quic_availability();
+            assert_eq!(availability.get(), QuicAvailability::Up);
+            first.fail_driver();
+            let seen = tokio::time::timeout(Duration::from_secs(30), availability.not_up())
+                .await
+                .expect("the driver's death is reported");
+            assert_eq!(seen, QuicAvailability::Down, "{case:?}");
+            // Ten minutes in 100 ms steps: past the first rebuild (1 s ±20%)
+            // and, had it failed, many later ones.
+            let mut up_after = None;
+            for step in 1..=6_000u64 {
+                time.advance(Duration::from_millis(100));
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                if up_after.is_none() && availability.get() == QuicAvailability::Up {
+                    up_after = Some(Duration::from_millis(100 * step));
+                }
+            }
+            let current = outbound.current_quic_endpoint().expect("the listener runs");
+            if rebuilds {
+                let up_after = up_after.unwrap_or_else(|| panic!("{case:?}: never Up again"));
+                assert!(
+                    up_after >= Duration::from_millis(800)
+                        && up_after <= Duration::from_millis(1_300),
+                    "the first rebuild follows the first wait: {up_after:?}"
+                );
+                assert_eq!(availability.get(), QuicAvailability::Up, "and stays up");
+                assert!(!current.same_endpoint(&first), "a new endpoint");
+                assert_eq!(current.availability().get(), QuicAvailability::Up);
+                assert_eq!(
+                    trace.matching(local, "rebuilt the endpoint at ").len(),
+                    1,
+                    "{:#?}",
+                    trace.records()
+                );
+            } else {
+                assert_eq!(up_after, None, "{case:?}: no rebuild");
+                assert_eq!(availability.get(), QuicAvailability::Down, "{case:?}");
+                assert!(current.same_endpoint(&first), "{case:?}: the dead endpoint");
+                assert!(trace.matching(local, "rebuilt the endpoint").is_empty());
+            }
+            if case == Case::Supervised {
+                // The watch the supervised node's listener exits on
+                // (`open_udp_transport`), recording the exit.
+                let restart = gateway_quic_restart(
+                    true,
+                    true,
+                    false,
+                    outbound.quic_availability(),
+                    None,
+                    std::time::SystemTime::now(),
+                );
+                let exit = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    listener_liveness(listener, restart, |_| true),
+                )
+                .await
+                .expect("the listener exits");
+                assert!(matches!(exit, ListenerExit::QuicEndpointDown), "{exit:?}");
+            } else {
+                assert!(
+                    !listener.is_finished(),
+                    "{case:?}: the listener keeps running"
+                );
+                listener.abort();
+            }
+        }
+        crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
+    })
+}
+
+/// Bind a rebuilding listener (rebuild on through the trace) with upgrades,
+/// on `network`/`port`; the handler, the listener task, the monitor and the
+/// trace.
+async fn rebuilding_listener(
+    network: &'static str,
+    port: u16,
+    time: &VirtualTime,
+) -> (
+    crate::transport::connection_handler::OutboundConnectionHandler<DemuxSocket<SimulationSocket>>,
+    tokio::task::JoinHandle<crate::transport::TransportError>,
+    crate::node::background_task_monitor::BackgroundTaskMonitor,
+    Registration,
+    Registration,
+) {
+    use crate::node::background_task_monitor::BackgroundTaskMonitor;
+    use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
+    use crate::transport::quic::breaker::BreakerOutcome;
+    use crate::transport::quic::upgrade::policy::QuicPolicyConfig;
+    let clock = Registration::time_source(network, time.clone());
+    let trace = crate::transport::in_memory_socket::quic_upgrade_trace(network);
+    let net = crate::transport::test_net::subnet();
+    let local = net.addr_port(1, port);
+    let registered = Registration::address(local, network);
+    trace.rebuild_endpoint(local);
+    let monitor = BackgroundTaskMonitor::new();
+    let mut config: crate::config::NetworkApiConfig = toml::from_str("").expect("default config");
+    config.transport_quic = Some("shadow".to_string());
+    let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
+        crate::transport::TransportKeypair::new(),
+        local.ip(),
+        port,
+        false,
+        UdpTransportConfig {
+            quic: Some(settings()),
+            quic_policy: Some(QuicPolicyConfig::new(&config, BreakerOutcome::NotConsulted)),
+            task_registrar: Some(monitor.late_registrar()),
+            ..UdpTransportConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    (outbound, listener, monitor, clock, registered)
+}
+
+/// Move the clock in 100 ms steps until the node's view reads `Up`; panics
+/// after ten virtual minutes.
+async fn advance_until_up(time: &VirtualTime, availability: QuicAvailabilityWatch) {
+    for _ in 0..6_000u64 {
+        time.advance(Duration::from_millis(100));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        if availability.get() == QuicAvailability::Up {
+            return;
+        }
+    }
+    panic!("the endpoint was not rebuilt");
+}
+
+/// Two consecutive rebuilds carry the node's path permits over: a permit
+/// taken before the first death is still held, and counted, on the endpoint
+/// the second rebuild built, whose cap is the same one.
+#[test]
+fn consecutive_rebuilds_keep_one_path_permit_cap() {
+    bounded(|| async move {
+        let time = VirtualTime::new();
+        let (outbound, listener, _monitor, _clock, _registered) =
+            rebuilding_listener("quic-rebuild-permits", 5010, &time).await;
+        let permits = outbound.current_quic_permits().expect("upgrades");
+        let limit = permits.limit();
+        let held = permits.try_acquire().expect("a permit");
+        let mut availability = outbound.quic_availability();
+        let mut previous = outbound.current_quic_endpoint().expect("an endpoint");
+        for round in 1..=2 {
+            previous.fail_driver();
+            tokio::time::timeout(Duration::from_secs(30), availability.not_up())
+                .await
+                .expect("the death is reported");
+            advance_until_up(&time, availability.clone()).await;
+            let current = outbound.current_quic_endpoint().expect("an endpoint");
+            assert!(
+                !current.same_endpoint(&previous),
+                "round {round}: a new endpoint"
+            );
+            let now = outbound.current_quic_permits().expect("upgrades");
+            assert_eq!(now.limit(), limit, "round {round}");
+            assert_eq!(now.in_use(), 1, "round {round}: the permit carried over");
+            previous = current;
+        }
+        drop(held);
+        let now = outbound.current_quic_permits().expect("upgrades");
+        assert_eq!(now.in_use(), 0, "released through the shared count");
+        listener.abort();
+    })
+}
+
+/// A real panic in quinn's endpoint driver (the lock poisoned, as in #6184)
+/// on a node that rebuilds: the node's monitor does not see the node fail
+/// (the rebuild loop owns the accept loop and router), and a new endpoint is
+/// built. A task that panics on the poisoned lock just before `Down` is the
+/// loop's unit test (`a_task_ending_as_the_endpoint_dies_is_the_death`) and
+/// the accept loop's own parking.
+#[test]
+fn a_quinn_driver_panic_on_a_rebuilding_node_is_rebuilt_from() {
+    in_child(
+        "a_quinn_driver_panic_on_a_rebuilding_node_is_rebuilt_from",
+        || {
+            bounded(|| async move {
+                let _seed = GlobalRng::seed_guard(SEED);
+                let time = VirtualTime::new();
+                let (outbound, listener, monitor, _clock, _registered) =
+                    rebuilding_listener("quic-rebuild-panic", 5011, &time).await;
+                let first = outbound.current_quic_endpoint().expect("an endpoint");
+                let mut availability = outbound.quic_availability();
+                first.faults().panic_receive_in_quinn();
+                let seen = tokio::time::timeout(Duration::from_secs(30), availability.not_up())
+                    .await
+                    .expect("the panic is reported");
+                assert_eq!(seen, QuicAvailability::Down);
+                advance_until_up(&time, availability.clone()).await;
+                let current = outbound.current_quic_endpoint().expect("an endpoint");
+                assert!(!current.same_endpoint(&first), "a new endpoint");
+                assert_eq!(current.availability().get(), QuicAvailability::Up);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), monitor.wait_for_any_exit())
+                        .await
+                        .is_err(),
+                    "the node's monitor saw no failure"
+                );
+                assert!(!listener.is_finished());
+                listener.abort();
+            });
+        },
+    );
 }
 
 /// When the node opens the transport with an endpoint, the endpoint's
@@ -3007,7 +3706,8 @@ fn the_transport_starts_the_accept_loop_through_the_late_registrar() {
             (5001, Some(settings()), false),
             (5002, None, true),
         ] {
-            let local = SocketAddr::from(([10, 201, 35, 1], port));
+            let net = crate::transport::test_net::subnet();
+            let local = net.addr_port(1, port);
             let _registered = Registration::address(local, network);
             let monitor = BackgroundTaskMonitor::new();
             // The node's order: the monitor waits before the transport opens.
@@ -3135,7 +3835,8 @@ fn the_transport_endpoint_runs_on_virtual_time_only_in_simulation() {
 
         // An in-memory socket whose network has no VirtualTime.
         let network = "quic-clock-no-virtual-time";
-        let local = SocketAddr::from(([10, 201, 37, 1], 5000));
+        let net = crate::transport::test_net::subnet();
+        let local = net.addr(1);
         let _registered = Registration::address(local, network);
         let (outbound, _inbound, listener) = bind_udp_listener::<InMemorySocket>(
             crate::transport::TransportKeypair::new(),
@@ -3154,7 +3855,7 @@ fn the_transport_endpoint_runs_on_virtual_time_only_in_simulation() {
         let network = "quic-clock-simulation";
         let time = VirtualTime::new();
         let _clock = Registration::time_source(network, time.clone());
-        let local = SocketAddr::from(([10, 201, 37, 2], 5000));
+        let local = net.addr(2);
         let _registered = Registration::address(local, network);
         let (outbound, _inbound, listener) = bind_udp_listener::<SimulationSocket>(
             crate::transport::TransportKeypair::new(),
@@ -3175,28 +3876,32 @@ fn the_transport_endpoint_runs_on_virtual_time_only_in_simulation() {
     })
 }
 
-/// A simulated node with both `transport-quic` and an egress cap is
-/// refused: the cap runs on `RealTime` and the simulated endpoint on
-/// `VirtualTime`. Either one alone binds, and so does QUIC with
-/// `total-bandwidth-limit = 0`, which builds no cap.
+/// The clock of a simulated node's egress cap. With `transport-quic` the cap
+/// runs on the network's `VirtualTime`, the clock of the node's endpoint, so
+/// the node binds and advancing the simulated clock moves the cap's. Without
+/// QUIC the cap keeps `RealTime`, which a simulated clock does not move. QUIC
+/// with `total-bandwidth-limit = 0` builds no cap.
 #[test]
-fn a_simulated_node_with_quic_and_an_egress_cap_is_refused() {
+fn a_simulated_node_with_quic_runs_its_egress_cap_on_virtual_time() {
     bounded(|| async move {
         use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
         use crate::transport::global_bandwidth::GlobalBandwidthManager;
+        use crate::transport::in_memory_socket::egress_cap_reading;
+        const RATE: usize = 1_000_000;
         let network = "quic-sim-egress-cap";
         let time = VirtualTime::new();
         let _clock = Registration::time_source(network, time.clone());
         let cap = |limit| Some(Arc::new(GlobalBandwidthManager::new(limit, None)));
-        for (port, quic, global_bandwidth, refused) in [
-            (5000, Some(settings()), cap(1_000_000), true),
-            (5001, Some(settings()), None, false),
-            (5002, None, cap(1_000_000), false),
-            (5003, Some(settings()), cap(0), false),
+        for (port, quic, global_bandwidth, expected) in [
+            (5000, Some(settings()), cap(RATE), Some(true)),
+            (5001, Some(settings()), None, None),
+            (5002, None, cap(RATE), Some(false)),
+            (5003, Some(settings()), cap(0), None),
         ] {
-            let local = SocketAddr::from(([10, 201, 38, 1], port));
+            let net = crate::transport::test_net::subnet();
+            let local = net.addr_port(1, port);
             let _registered = Registration::address(local, network);
-            let bound = bind_udp_listener::<SimulationSocket>(
+            let (_, _, listener) = bind_udp_listener::<SimulationSocket>(
                 crate::transport::TransportKeypair::new(),
                 local.ip(),
                 port,
@@ -3207,21 +3912,34 @@ fn a_simulated_node_with_quic_and_an_egress_cap_is_refused() {
                     ..UdpTransportConfig::default()
                 },
             )
-            .await;
-            match bound {
-                Ok((_, _, listener)) => {
-                    assert!(!refused, "port {port}: QUIC plus a cap must be refused");
-                    listener.abort();
-                }
-                Err(error) => {
-                    assert!(refused, "port {port}: refused: {error}");
-                    let text = error.to_string();
-                    assert!(
-                        text.contains("transport-quic") && text.contains("total-bandwidth-limit"),
-                        "the error names both settings: {text}"
-                    );
+            .await
+            .unwrap_or_else(|error| panic!("port {port}: {error}"));
+            let before = egress_cap_reading(network, local)
+                .unwrap_or_else(|| panic!("port {port}: no socket"));
+            match expected {
+                None => assert!(before.is_none(), "port {port}: no cap is built"),
+                Some(on_virtual_time) => {
+                    let before = before.unwrap_or_else(|| panic!("port {port}: no cap"));
+                    assert_eq!(before.rate_bytes_per_sec, RATE as u64);
+                    time.advance(Duration::from_secs(100));
+                    let after = egress_cap_reading(network, local).unwrap().unwrap();
+                    let moved = after.now_nanos.saturating_sub(before.now_nanos);
+                    if on_virtual_time {
+                        assert_eq!(
+                            after.now_nanos,
+                            time.now_nanos(),
+                            "port {port}: the cap reads the simulated clock"
+                        );
+                        assert_eq!(moved, 100_000_000_000, "port {port}");
+                    } else {
+                        assert!(
+                            moved < 50_000_000_000,
+                            "port {port}: a cap without QUIC stays on RealTime"
+                        );
+                    }
                 }
             }
+            listener.abort();
         }
     })
 }
@@ -3235,13 +3953,8 @@ fn concurrent_closers_close_and_count_once() {
     bounded(|| async move {
         use crate::transport::metrics::{QuicCloseCode, TRANSPORT_METRICS};
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-close-once",
-            "10.201.36.1:5000".parse().unwrap(),
-            "10.201.36.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-close-once", net.addr(1), net.addr(2), None).await;
 
         // Deterministic: a close already in progress wins.
         let (_, client, _server) = pair.transfer(payload(100), Duration::from_secs(60)).await;
@@ -3447,13 +4160,8 @@ fn a_panic_in_the_socket_adapter_turns_quic_off_and_the_node_keeps_running() {
                 use crate::transport::QuicErrorKind;
                 use crate::transport::metrics::TRANSPORT_METRICS;
                 let _seed = GlobalRng::seed_guard(SEED);
-                let pair = pair(
-                    "quic-panic-adapter-receive",
-                    "10.201.37.1:5000".parse().unwrap(),
-                    "10.201.37.2:5000".parse().unwrap(),
-                    None,
-                )
-                .await;
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-adapter-receive", net.addr(1), net.addr(2), None).await;
                 let (_, client, _server) =
                     pair.transfer(payload(100), Duration::from_secs(60)).await;
                 let client_conn = client.inner().clone();
@@ -3601,23 +4309,14 @@ enum ConnectionFault {
 /// Bounded by a count of adapter calls, not by the wall clock. The
 /// path's send fails as `EndpointDown` (the connection's watcher closes it
 /// on `Down`, which fails a call waiting on a driver that has ended).
-fn connection_driver_fault_is_caught_once(
-    network: &'static str,
-    octet: u8,
-    fault: ConnectionFault,
-) {
+fn connection_driver_fault_is_caught_once(network: &'static str, fault: ConnectionFault) {
     bounded(move || async move {
         use super::path::QuicPath;
         use crate::transport::QuicErrorKind;
         use crate::transport::metrics::TRANSPORT_METRICS;
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            network,
-            SocketAddr::from(([10, 201, octet, 1], 5000)),
-            SocketAddr::from(([10, 201, octet, 2], 5000)),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair(network, net.addr(1), net.addr(2), None).await;
         let (_, client, _server) = pair.transfer(payload(100), Duration::from_secs(60)).await;
         let client_conn = client.inner().clone();
         let (path, _inbound) = QuicPath::new(client, pair.time.clone());
@@ -3687,7 +4386,6 @@ fn a_persistent_panic_in_write_readiness_is_caught_once_and_does_not_loop() {
         || {
             connection_driver_fault_is_caught_once(
                 "quic-panic-writable",
-                38,
                 ConnectionFault::WriteReadiness,
             );
         },
@@ -3699,57 +4397,409 @@ fn a_persistent_panic_in_socket_send_is_caught_once_and_does_not_loop() {
     in_child(
         "a_persistent_panic_in_socket_send_is_caught_once_and_does_not_loop",
         || {
-            connection_driver_fault_is_caught_once("quic-panic-send", 40, ConnectionFault::Send);
+            connection_driver_fault_is_caught_once("quic-panic-send", ConnectionFault::Send);
         },
     );
 }
 
-/// NOT contained, pinned so it is not forgotten: a panic that unwinds
-/// through quinn's ENDPOINT driver (as one in quinn's own code would)
-/// aborts the process. quinn spawns the driver inside its own `async`
-/// block, and the unwind out of that block drops it during the unwind (no
-/// catch around the spawned future, ours or tokio's, runs first); then
-/// `EndpointDriver::drop` (`endpoint.rs:403`) and `EndpointRef::drop`
-/// (`endpoint.rs:724`) unwrap the lock the panic poisoned (quinn 0.11.12).
-/// The fix belongs in quinn: both destructors must tolerate a poisoned
-/// lock.
+/// How a supervised node's transport listener (`listener_liveness`, watching
+/// `endpoint` as a supervised gateway or peer does) ends for the endpoint's
+/// current state, the death recorded in the breaker marker: the node's
+/// fatal-listener path exits the process on `QuicEndpointDown`.
+async fn supervised_listener_exit(endpoint: &QuicEndpoint) -> crate::transport::ListenerExit {
+    use crate::transport::connection_handler::{GatewayQuicRestartWatch, listener_liveness};
+    let listen_task = tokio::spawn(std::future::pending::<crate::transport::TransportError>());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        listener_liveness(
+            listen_task,
+            Some(GatewayQuicRestartWatch {
+                endpoint: Some(endpoint.availability()),
+                restore_after: None,
+            }),
+            |_| true,
+        ),
+    )
+    .await
+    .expect("the death ends the listener")
+}
+
+/// CONTAINED since quinn#2987 (the `freenet-quinn` fork): a panic that
+/// unwinds through quinn's ENDPOINT driver (as one in quinn's own code
+/// would) no longer aborts the process (#6184). quinn spawns the driver
+/// inside its own `async` block, and the unwind out of that block drops the
+/// driver during the unwind; `EndpointDriver::drop` and `EndpointRef::drop`
+/// used to unwrap the lock the panic poisoned and abort. They now tolerate
+/// it, so the panic reaches `watch_endpoint_driver`, which reports the
+/// endpoint Down. The child process would abort (and so fail) without the
+/// fix, and would sit `Up` with nothing driving the endpoint without the
+/// catch in `watch_endpoint_driver`.
 #[test]
-fn a_panic_unwinding_through_the_endpoint_driver_still_aborts() {
-    const NAME: &str = "a_panic_unwinding_through_the_endpoint_driver_still_aborts";
-    if std::env::var_os(PANIC_CHILD_ENV).is_some() {
+fn a_panic_unwinding_through_the_endpoint_driver_is_contained() {
+    in_child(
+        "a_panic_unwinding_through_the_endpoint_driver_is_contained",
+        || {
+            bounded(|| async move {
+                let _seed = GlobalRng::seed_guard(SEED);
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-in-quinn", net.addr(1), net.addr(2), None).await;
+                pair.a.faults().panic_receive_in_quinn();
+                let mut availability = pair.a.availability();
+                let state = drive(&pair.time, Duration::from_secs(1), async move {
+                    availability.not_up().await
+                })
+                .await;
+                assert_eq!(state, QuicAvailability::Down);
+                assert_eq!(TRANSPORT_METRICS.quic_endpoint_down_at(pair.a_addr), 1);
+                // The panic was quinn's, not the socket adapter's.
+                assert_eq!(TRANSPORT_METRICS.quic_adapter_panicked_at(pair.a_addr), 0);
+                let exit = supervised_listener_exit(&pair.a).await;
+                assert!(
+                    matches!(exit, crate::transport::ListenerExit::QuicEndpointDown),
+                    "{exit:?}"
+                );
+                // The endpoint's state lock is poisoned: a connect is refused
+                // before it reaches quinn.
+                pair.a
+                    .connect(pair.b_addr, &pair.b_key())
+                    .await
+                    .expect_err("the endpoint is down");
+            });
+        },
+    );
+}
+
+/// After a panic in quinn's endpoint driver the monitored accept loop
+/// stops (parks) instead of polling quinn's `accept`, which unwraps the
+/// poisoned lock and would panic the loop, a node failure that would race the
+/// supervised `QuicEndpointDown` exit. `EndpointDriver::drop` wakes the
+/// loop's pending `accept` during the unwind, so when the loop next runs both
+/// its branches are ready; the loop's `select` must take the availability
+/// first. tokio's unbiased `select` picks a branch at random, so several
+/// endpoints are tried: an unbiased loop survives all eight with odds 1 in
+/// 256.
+#[test]
+fn the_accept_loop_stops_without_polling_quinn_after_a_driver_panic() {
+    in_child(
+        "the_accept_loop_stops_without_polling_quinn_after_a_driver_panic",
+        || {
+            bounded(|| async move {
+                use crate::node::background_task_monitor::BackgroundTaskMonitor;
+                let _seed = GlobalRng::seed_guard(SEED);
+                for round in 0..8 {
+                    let net = crate::transport::test_net::subnet();
+                    let pair = pair("quic-panic-accept-loop", net.addr(1), net.addr(2), None).await;
+                    let monitor = BackgroundTaskMonitor::new();
+                    let (attempts, _attempts_rx) = tokio::sync::mpsc::channel(4);
+                    assert!(
+                        pair.a
+                            .spawn_accept_loop(&monitor.late_registrar(), attempts)
+                    );
+                    let wait = tokio::spawn(monitor.wait_for_any_exit());
+                    // Let the loop reach quinn's `accept` and park on it.
+                    for _ in 0..16 {
+                        tokio::task::yield_now().await;
+                    }
+                    pair.a.faults().panic_receive_in_quinn();
+                    let mut availability = pair.a.availability();
+                    let state = drive(&pair.time, Duration::from_secs(1), async move {
+                        availability.not_up().await
+                    })
+                    .await;
+                    assert_eq!(state, QuicAvailability::Down, "round {round}");
+                    for _ in 0..16 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert!(
+                        !wait.is_finished(),
+                        "round {round}: the accept loop ended (panicked on quinn's poisoned lock)"
+                    );
+                    wait.abort();
+                }
+            });
+        },
+    );
+}
+
+/// #6184 backstop: a monitored task that a quinn driver panic kills (here
+/// the accept call quinn's poisoned endpoint lock panics, as the accept
+/// loop's would on another worker in the moment before the watcher reports
+/// Down) is recognised by `driver_death_restart`, which records the death
+/// once, so the node exits with the listener's `QuicEndpointDown` code
+/// (`p2p_impl`'s monitor arm, pinned there), which the post-update rollback
+/// does not count (pinned in `rollback`).
+#[test]
+fn a_task_a_driver_panic_kills_exits_as_the_endpoint_death() {
+    in_child(
+        "a_task_a_driver_panic_kills_exits_as_the_endpoint_death",
+        || {
+            bounded(|| async move {
+                use crate::config::GlobalExecutor;
+                use crate::node::background_task_monitor::BackgroundTaskMonitor;
+                use crate::transport::quic::liveness::{
+                    driver_death_restart, exit_for_endpoint_death,
+                };
+                let _seed = GlobalRng::seed_guard(SEED);
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-monitored-task", net.addr(1), net.addr(2), None).await;
+                // A supervised node: its listener exits for an endpoint death.
+                exit_for_endpoint_death();
+                pair.a.faults().panic_receive_in_quinn();
+                let mut availability = pair.a.availability();
+                let state = drive(&pair.time, Duration::from_secs(1), async move {
+                    availability.not_up().await
+                })
+                .await;
+                assert_eq!(state, QuicAvailability::Down);
+                let monitor = BackgroundTaskMonitor::new();
+                let a = pair.a.clone();
+                monitor.late_registrar().register(
+                    "poisoned_accept",
+                    GlobalExecutor::spawn(async move {
+                        let _ = a.accept().await;
+                        std::future::pending::<()>().await;
+                    }),
+                );
+                let failed = drive(
+                    &pair.time,
+                    Duration::from_secs(1),
+                    monitor.wait_for_any_exit(),
+                )
+                .await;
+                assert!(failed.to_string().contains("panic"), "{failed:#}");
+                let records = std::sync::atomic::AtomicU32::new(0);
+                let restart = driver_death_restart(|_| {
+                    records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                })
+                .await;
+                assert!(restart, "the failure exits as the endpoint death");
+                assert_eq!(records.into_inner(), 1, "the death is recorded");
+            });
+        },
+    );
+}
+
+/// A failed monitored task that no driver panic explains keeps its own exit:
+/// `driver_death_restart` waits for a driver panic's report and, with none,
+/// records nothing.
+#[test]
+fn a_task_failure_with_no_driver_panic_keeps_its_exit() {
+    in_child("a_task_failure_with_no_driver_panic_keeps_its_exit", || {
+        bounded(|| async move {
+            use crate::transport::quic::liveness::{driver_death_restart, exit_for_endpoint_death};
+            exit_for_endpoint_death();
+            let restart = driver_death_restart(|_| panic!("nothing to record")).await;
+            assert!(!restart);
+        });
+    });
+}
+
+/// A panic that unwinds through one of quinn's CONNECTION drivers (as one
+/// in quinn's own code would) is an endpoint death: caught by
+/// `watch_connection_driver`, the endpoint turns Down, which on a supervised
+/// node exits for a restart (`QuicEndpointDown`). Without the catch the tokio
+/// task would swallow the panic and the endpoint would stay `Up` with one
+/// connection wedged on a poisoned lock. The poisoned connection is not
+/// touched again here: a later call on it panics in its caller, by design
+/// (see `liveness`).
+#[test]
+fn a_panic_in_a_quinn_connection_driver_drives_the_endpoint_down() {
+    in_child(
+        "a_panic_in_a_quinn_connection_driver_drives_the_endpoint_down",
+        || {
+            bounded(|| async move {
+                use super::path::QuicPath;
+                let _seed = GlobalRng::seed_guard(SEED);
+                let net = crate::transport::test_net::subnet();
+                let pair = pair(
+                    "quic-panic-connection-driver",
+                    net.addr(1),
+                    net.addr(2),
+                    None,
+                )
+                .await;
+                let (_, client, _server) =
+                    pair.transfer(payload(100), Duration::from_secs(60)).await;
+                let (path, _inbound) = QuicPath::new(client, pair.time.clone());
+                pair.a.faults().panic_next_writable_in_quinn();
+                let send = tokio::spawn(async move {
+                    path.send_short(b"boom").await.ok();
+                    drop(path);
+                });
+                let mut availability = pair.a.availability();
+                let state = drive(&pair.time, Duration::from_secs(5), async move {
+                    availability.not_up().await
+                })
+                .await;
+                assert_eq!(state, QuicAvailability::Down);
+                assert_eq!(TRANSPORT_METRICS.quic_endpoint_down_at(pair.a_addr), 1);
+                assert_eq!(TRANSPORT_METRICS.quic_adapter_panicked_at(pair.a_addr), 0);
+                let exit = supervised_listener_exit(&pair.a).await;
+                assert!(
+                    matches!(exit, crate::transport::ListenerExit::QuicEndpointDown),
+                    "{exit:?}"
+                );
+                send.abort();
+            });
+        },
+    );
+}
+
+/// #6184: a send still writing when its connection's driver panics does not
+/// abort the process. The panic poisons the connection's state lock with the
+/// send blocked on flow control; at the send's deadline `bounded_send` polls
+/// it once more, `SendStream::poll_write` unwraps the poisoned lock and
+/// panics, and the unwind drops the unfinished `Outgoing`. Its Drop used to
+/// reset the stream, which unwraps the same lock: a second panic during the
+/// unwind, which aborts. The child dies with SIGABRT without the skip in
+/// `Outgoing::drop`. The send's own panic is allowed (see `liveness`), and
+/// required: it is what makes the drop run during an unwind. The panic is
+/// reported before the deadline, so this pins the guard's
+/// `quinn_may_be_poisoned` half; its `panicking()` half covers a poll that
+/// beats the report on another worker, which no deterministic test reaches.
+#[test]
+fn a_send_in_flight_on_a_poisoned_connection_does_not_abort() {
+    in_child(
+        "a_send_in_flight_on_a_poisoned_connection_does_not_abort",
+        || {
+            bounded(|| async move {
+                use super::path::QuicPath;
+                let _seed = GlobalRng::seed_guard(SEED);
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-send-in-flight", net.addr(1), net.addr(2), None).await;
+                let (_, client, server) =
+                    pair.transfer(payload(100), Duration::from_secs(60)).await;
+                let (path, _inbound) = QuicPath::new(client, pair.time.clone());
+                // Larger than the peer's stream window (at most 8 MiB), which
+                // nobody reads: the write blocks on flow control.
+                let time = pair.time.clone();
+                let send = tokio::spawn(async move {
+                    let sent = path
+                        .send_stream_bounded(
+                            &time,
+                            Duration::from_secs(120),
+                            crate::transport::StreamId::next(),
+                            None,
+                            bytes::Bytes::from(vec![7u8; 32 << 20]),
+                            None,
+                        )
+                        .await;
+                    drop(path);
+                    sent
+                });
+                let time = pair.time.clone();
+                drive(&pair.time, Duration::from_secs(10), async move {
+                    time.sleep(Duration::from_secs(2)).await;
+                })
+                .await;
+                if send.is_finished() {
+                    panic!("the send was not blocked: {:?}", send.await);
+                }
+                pair.a.faults().panic_next_writable_in_quinn();
+                // An empty stream from the peer makes this side's connection
+                // driver transmit (its acknowledgement) at once, while the
+                // send is blocked.
+                let peer = server.inner().clone();
+                let poke = tokio::spawn(async move {
+                    let mut stream = peer.open_uni().await.ok()?;
+                    stream.finish().ok()
+                });
+                let mut availability = pair.a.availability();
+                let state = drive(&pair.time, Duration::from_secs(1), async move {
+                    availability.not_up().await
+                })
+                .await;
+                assert_eq!(state, QuicAvailability::Down);
+                if send.is_finished() {
+                    panic!("the send ended before its deadline: {:?}", send.await);
+                }
+                // Past the send's deadline: it is polled on the poisoned lock.
+                let time = pair.time.clone();
+                drive(&pair.time, Duration::from_secs(300), async move {
+                    time.sleep(Duration::from_secs(200)).await;
+                })
+                .await;
+                assert!(send.is_finished(), "the send outlived its deadline");
+                let ended = send.await;
+                assert!(
+                    ended.as_ref().is_err_and(|ended| ended.is_panic()),
+                    "the send did not reach the poisoned lock: {ended:?}"
+                );
+                poke.abort();
+                drop(server);
+            });
+        },
+    );
+}
+
+/// #6184: a close made during an unwind on a connection whose state lock a
+/// quinn panic poisoned, before the connection's watcher closed it, does not
+/// abort: `QuicCloser::close_inner` moves the close to a task, where its
+/// panic on the lock ends only that task. In the node this is a session's
+/// `EndOnExit::drop` (or `QuicPathState::drop`) tearing down its path while
+/// the session's task unwinds. A second closer on the connection stands in
+/// for the path's, so the watcher's close does not take the close first.
+/// Without the deferral the child dies with SIGABRT.
+#[test]
+fn a_close_during_an_unwind_on_a_poisoned_connection_does_not_abort() {
+    in_child(
+        "a_close_during_an_unwind_on_a_poisoned_connection_does_not_abort",
+        || {
+            bounded(|| async move {
+                struct CloseOnDrop(QuicCloser);
+                impl Drop for CloseOnDrop {
+                    fn drop(&mut self) {
+                        self.0.close(QuicCloseCode::Downgrade);
+                    }
+                }
+                let _seed = GlobalRng::seed_guard(SEED);
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-close-unwind", net.addr(1), net.addr(2), None).await;
+                let (_, client, server) =
+                    pair.transfer(payload(100), Duration::from_secs(60)).await;
+                let closer = QuicCloser::new(client.inner().clone(), pair.a.owner.health.clone());
+                pair.a.faults().panic_next_writable_in_quinn();
+                // An empty stream from the peer makes this side's connection
+                // driver transmit (its acknowledgement) at once.
+                let peer = server.inner().clone();
+                let poke = tokio::spawn(async move {
+                    let mut stream = peer.open_uni().await.ok()?;
+                    stream.finish().ok()
+                });
+                let mut availability = pair.a.availability();
+                let state = drive(&pair.time, Duration::from_secs(1), async move {
+                    availability.not_up().await
+                })
+                .await;
+                assert_eq!(state, QuicAvailability::Down);
+                let unwound = tokio::spawn(async move {
+                    let _close = CloseOnDrop(closer);
+                    panic!("a panic unrelated to quinn, unwinding through the close");
+                });
+                assert!(unwound.await.is_err_and(|unwound| unwound.is_panic()));
+                // The deferred close runs, and panics on the lock in its task.
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                poke.abort();
+                drop((client, server));
+            });
+        },
+    );
+}
+
+/// #6184: attempts queued for the attempt router before a quinn driver
+/// panic are dropped once the endpoint is not Up, never answered on its
+/// poisoned lock (body in `upgrade::driver::tests`).
+#[test]
+fn attempts_queued_before_a_driver_panic_are_dropped() {
+    in_child("attempts_queued_before_a_driver_panic_are_dropped", || {
         bounded(|| async move {
             let _seed = GlobalRng::seed_guard(SEED);
-            let pair = pair(
-                "quic-panic-in-quinn",
-                "10.201.39.1:5000".parse().unwrap(),
-                "10.201.39.2:5000".parse().unwrap(),
-                None,
-            )
-            .await;
-            pair.a.faults().panic_receive_in_quinn();
-            let mut availability = pair.a.availability();
-            drive(&pair.time, Duration::from_secs(1), async move {
-                availability.not_up().await
-            })
-            .await;
+            super::upgrade::driver::tests::route_attempts_queued_before_a_driver_panic().await;
         });
-        return;
-    }
-    let (test, output) = run_child(NAME);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    #[cfg(unix)]
-    let aborted = {
-        use std::os::unix::process::ExitStatusExt;
-        output.status.signal() == Some(6) // SIGABRT
-    };
-    #[cfg(not(unix))]
-    let aborted = !output.status.success();
-    assert!(
-        aborted && stderr.contains("unwinding through quinn"),
-        "{test} no longer aborts ({}): quinn may be fixed. Remove this pin and update the \
-         transport docs (quic/liveness.rs, .claude/rules/transport.md).\nstderr:\n{stderr}",
-        output.status
-    );
+    });
 }
 
 /// End to end, after a real socket-adapter panic in a connection driver: a
@@ -3767,13 +4817,8 @@ fn connect_right_after_an_adapter_panic_is_refused() {
             use super::path::QuicPath;
             use crate::transport::QuicErrorKind;
             let _seed = GlobalRng::seed_guard(SEED);
-            let pair = pair(
-                "quic-panic-connect-guard",
-                "10.201.41.1:5000".parse().unwrap(),
-                "10.201.41.2:5000".parse().unwrap(),
-                None,
-            )
-            .await;
+            let net = crate::transport::test_net::subnet();
+            let pair = pair("quic-panic-connect-guard", net.addr(1), net.addr(2), None).await;
             let (_, client, _server) = pair.transfer(payload(100), Duration::from_secs(60)).await;
             let (path, _inbound) = QuicPath::new(client, pair.time.clone());
             // One panic, in the existing connection's driver.
@@ -3823,13 +4868,8 @@ fn a_panic_during_connect_ends_the_handshake_and_releases_its_permit() {
             bounded(|| async move {
                 use crate::transport::QuicErrorKind;
                 let _seed = GlobalRng::seed_guard(SEED);
-                let pair = pair(
-                    "quic-panic-connect",
-                    "10.201.42.1:5000".parse().unwrap(),
-                    "10.201.42.2:5000".parse().unwrap(),
-                    None,
-                )
-                .await;
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-connect", net.addr(1), net.addr(2), None).await;
                 let _permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
                 pair.a.faults().panic_every_writable();
                 let (a, b_addr, b_key) = (pair.a.clone(), pair.b_addr, pair.b_key());
@@ -3869,13 +4909,8 @@ fn a_panic_during_establish_ends_the_handshake_and_releases_its_permit() {
             bounded(|| async move {
                 use crate::transport::QuicErrorKind;
                 let _seed = GlobalRng::seed_guard(SEED);
-                let pair = pair(
-                    "quic-panic-establish",
-                    "10.201.43.1:5000".parse().unwrap(),
-                    "10.201.43.2:5000".parse().unwrap(),
-                    None,
-                )
-                .await;
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-establish", net.addr(1), net.addr(2), None).await;
                 let permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
                 let (a, b_addr, b_key) = (pair.a.clone(), pair.b_addr, pair.b_key());
                 let client =
@@ -3924,13 +4959,8 @@ fn an_adapter_panic_ends_every_connection_and_counts_once() {
                 use crate::transport::QuicErrorKind;
                 use crate::transport::metrics::TRANSPORT_METRICS;
                 let _seed = GlobalRng::seed_guard(SEED);
-                let pair = pair(
-                    "quic-panic-two-connections",
-                    "10.201.44.1:5000".parse().unwrap(),
-                    "10.201.44.2:5000".parse().unwrap(),
-                    None,
-                )
-                .await;
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-two-connections", net.addr(1), net.addr(2), None).await;
                 let (_, client1, server1) =
                     pair.transfer(payload(100), Duration::from_secs(60)).await;
                 let (_, client2, server2) =
@@ -4009,13 +5039,8 @@ fn after_down_nothing_reaches_the_wire_before_quinn_notices() {
                 use crate::transport::QuicErrorKind;
                 use crate::transport::metrics::TRANSPORT_METRICS;
                 let _seed = GlobalRng::seed_guard(SEED);
-                let pair = pair(
-                    "quic-panic-window",
-                    "10.201.45.1:5000".parse().unwrap(),
-                    "10.201.45.2:5000".parse().unwrap(),
-                    None,
-                )
-                .await;
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-window", net.addr(1), net.addr(2), None).await;
                 let (_, client, _server) =
                     pair.transfer(payload(100), Duration::from_secs(60)).await;
                 let conn = client.inner().clone();
@@ -4087,17 +5112,12 @@ enum HandshakeFault {
 /// receive panic ends the endpoint driver, whose drop ends the connection.
 /// The server never answers, so only the fault can end the handshake
 /// within the limit.
-fn handshake_fault_ends_connect(network: &'static str, octet: u8, fault: HandshakeFault) {
+fn handshake_fault_ends_connect(network: &'static str, fault: HandshakeFault) {
     bounded(move || async move {
         use crate::transport::QuicErrorKind;
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            network,
-            SocketAddr::from(([10, 201, octet, 1], 5000)),
-            SocketAddr::from(([10, 201, octet, 2], 5000)),
-            None,
-        )
-        .await;
+        let net = crate::transport::test_net::subnet();
+        let pair = pair(network, net.addr(1), net.addr(2), None).await;
         if let HandshakeFault::Send = fault {
             pair.a.faults().panic_every_send();
         }
@@ -4146,14 +5166,14 @@ fn handshake_fault_ends_connect(network: &'static str, octet: u8, fault: Handsha
 #[test]
 fn a_send_panic_during_connect_ends_the_handshake() {
     in_child("a_send_panic_during_connect_ends_the_handshake", || {
-        handshake_fault_ends_connect("quic-panic-connect-send", 46, HandshakeFault::Send);
+        handshake_fault_ends_connect("quic-panic-connect-send", HandshakeFault::Send);
     });
 }
 
 #[test]
 fn a_receive_panic_during_connect_ends_the_handshake() {
     in_child("a_receive_panic_during_connect_ends_the_handshake", || {
-        handshake_fault_ends_connect("quic-panic-connect-recv", 47, HandshakeFault::Receive);
+        handshake_fault_ends_connect("quic-panic-connect-recv", HandshakeFault::Receive);
     });
 }
 
@@ -4169,7 +5189,8 @@ fn an_aborting_build_refuses_the_endpoint() {
     bounded(|| async move {
         let _seed = GlobalRng::seed_guard(SEED);
         let network = "quic-abort-build";
-        let addr: SocketAddr = "10.201.48.1:5000".parse().unwrap();
+        let net = crate::transport::test_net::subnet();
+        let addr: SocketAddr = net.addr(1);
         let time = VirtualTime::new();
         register_network_time_source(network, time.clone());
         register_address_network(addr, network);
@@ -4226,7 +5247,8 @@ fn the_adapter_refuses_sends_after_a_panic_without_running() {
 fn adapter_refuses_sends_after_a_panic() {
     use quinn::AsyncUdpSocket;
     use std::task::{Context, Poll};
-    let local: SocketAddr = "10.201.49.1:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
     let health = super::liveness::EndpointHealth::new(local);
     let demux = Arc::new(DemuxSocket::wrap(
         ScriptedSocket::new(SendMode::Send, Vec::new()),
@@ -4244,14 +5266,16 @@ fn adapter_refuses_sends_after_a_panic() {
     faults.panic_every_writable();
     health.adapter_panicked("test", &"reported by the test");
 
-    let to: SocketAddr = "10.201.49.2:5000".parse().unwrap();
+    let to: SocketAddr = net.addr(2);
     let error = socket
         .try_send(&transmit(&[0xC0; 100], to))
         .expect_err("the adapter caught a panic");
     assert!(error.to_string().contains("adapter panicked"), "{error}");
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
-    let mut poller = socket.clone().create_io_poller();
+    let mut poller = super::socket::with_poller_holds(&Arc::new(socket.cap_holds().like()), || {
+        socket.clone().create_io_poller()
+    });
     assert!(matches!(
         poller.as_mut().poll_writable(&mut cx),
         Poll::Ready(Err(_))
@@ -4286,13 +5310,8 @@ fn an_adapter_panic_after_release_closes_its_connections() {
                 use super::path::QuicPath;
                 use crate::transport::metrics::TRANSPORT_METRICS;
                 let _seed = GlobalRng::seed_guard(SEED);
-                let pair = pair(
-                    "quic-panic-after-release",
-                    "10.201.50.1:5000".parse().unwrap(),
-                    "10.201.50.2:5000".parse().unwrap(),
-                    None,
-                )
-                .await;
+                let net = crate::transport::test_net::subnet();
+                let pair = pair("quic-panic-after-release", net.addr(1), net.addr(2), None).await;
                 let (_, client1, _server1) =
                     pair.transfer(payload(100), Duration::from_secs(60)).await;
                 let (_, client2, _server2) =
@@ -4348,14 +5367,9 @@ fn a_release_without_a_panic_closes_nothing() {
     bounded(|| async move {
         use crate::transport::metrics::TRANSPORT_METRICS;
         let _seed = GlobalRng::seed_guard(SEED);
-        let pair = pair(
-            "quic-release-no-panic",
-            "10.201.51.1:5000".parse().unwrap(),
-            "10.201.51.2:5000".parse().unwrap(),
-            None,
-        )
-        .await;
-        let elsewhere = super::liveness::EndpointHealth::new("10.201.51.3:5000".parse().unwrap());
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-release-no-panic", net.addr(1), net.addr(2), None).await;
+        let elsewhere = super::liveness::EndpointHealth::new(net.addr(3));
         let (_, client, server) = pair.transfer(payload(100), Duration::from_secs(60)).await;
         pair.a.owner.health.release();
         assert_eq!(pair.a.availability().get(), QuicAvailability::Released);
@@ -4419,8 +5433,9 @@ fn a_retry_token_is_honoured_for_its_lifetime_on_the_endpoint_clock() {
     let endpoint_config = || Arc::new(config::endpoint_config().unwrap());
     let mut server = Endpoint::new(endpoint_config(), Some(Arc::new(server_config)), true, None);
     let mut client = Endpoint::new(endpoint_config(), None, true, None);
-    let client_addr: SocketAddr = "10.205.0.1:5000".parse().unwrap();
-    let server_addr: SocketAddr = "10.205.0.2:5000".parse().unwrap();
+    let net = crate::transport::test_net::subnet();
+    let client_addr: SocketAddr = net.addr(1);
+    let server_addr: SocketAddr = net.addr(2);
     let now = tokio::time::Instant::now().into_std();
 
     let (_, mut connection) = client
@@ -4487,4 +5502,1714 @@ fn a_retry_token_is_honoured_for_its_lifetime_on_the_endpoint_clock() {
         matches!(arrive(&mut server), Some(DatagramEvent::Response(_))),
         "past its lifetime the token is answered with a close"
     );
+}
+
+/// The QUIC poller hands its admission to the transmit that follows it on the
+/// same thread, as quinn 0.11.12 calls them (`poll_writable`, then `try_send`,
+/// back to back): that transmit's take uses exactly that admission, and other
+/// senders' admissions, made before the poll and between the poll and the
+/// send, stay outstanding. A send on another thread (quinn's endpoint
+/// `respond`, which never polls) finds no handoff and uses no admission. Pins
+/// the call order this relies on: a quinn bump must keep it.
+#[test]
+fn a_poller_hands_its_admission_to_the_transmit_that_follows() {
+    use crate::transport::egress_cap::AdmissionWaiter;
+    use quinn::AsyncUdpSocket;
+    use std::task::Context;
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    let target: SocketAddr = net.addr(2);
+    let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((1_000_000, &time)));
+    let cap = demux.egress_cap().unwrap();
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut before = AdmissionWaiter::default();
+    assert!(cap.poll_admit(1200, &mut before, &mut cx).is_ready());
+    let mut poller = socket.clone().create_io_poller();
+    assert!(poller.as_mut().poll_writable(&mut cx).is_ready());
+    let mut between = AdmissionWaiter::default();
+    assert!(cap.poll_admit(1200, &mut between, &mut cx).is_ready());
+    let (before_id, between_id) = (before.admission().unwrap(), between.admission().unwrap());
+
+    // quinn's endpoint response, on another thread: no handoff there.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| socket.try_send(&transmit(&[0xC0; 1200], target)))
+            .join()
+            .unwrap()
+            .expect("the bucket has room for a response beside three admissions");
+    });
+    assert_eq!(
+        cap.admissions_outstanding(),
+        3,
+        "the response used no admission"
+    );
+
+    socket.try_send(&transmit(&[0xC0; 1200], target)).unwrap();
+    assert_eq!(
+        cap.admissions_outstanding(),
+        2,
+        "the transmit used one admission"
+    );
+    assert!(
+        cap.admission_outstanding(before_id),
+        "not the older sender's"
+    );
+    assert!(cap.admission_outstanding(between_id), "nor the newer one's");
+}
+
+/// A handoff whose transmit never reached the cap (the send returned first)
+/// goes to no other transmit: the poller's next poll clears it, and a send
+/// with no poll then uses no admission.
+#[test]
+fn an_unused_handoff_goes_to_no_other_transmit() {
+    use quinn::AsyncUdpSocket;
+    use std::task::Context;
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let local: SocketAddr = net.addr(1);
+    let target: SocketAddr = net.addr(2);
+    let (socket, demux) = scripted(local, SendMode::Send, Vec::new(), Some((1_000_000, &time)));
+    let cap = demux.egress_cap().unwrap();
+    // Room for one datagram and a bit.
+    cap.charge_unpaced(cap.burst_bytes() as usize - 1300);
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut admitted = socket.clone().create_io_poller();
+    assert!(admitted.as_mut().poll_writable(&mut cx).is_ready());
+    // Another connection polls on this thread before any send: refused, as
+    // the datagram is owed.
+    let mut other = socket.clone().create_io_poller();
+    assert!(other.as_mut().poll_writable(&mut cx).is_pending());
+    let err = socket
+        .try_send(&transmit(&[0xC0; 1200], target))
+        .unwrap_err();
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "a send with no handoff must leave the admitted connection's datagram"
+    );
+    assert_eq!(cap.admissions_outstanding(), 1);
+}
+
+/// A handoff names its cap: a transmit on another node's socket on the same
+/// thread (a simulation runs many nodes on one) uses none of that node's
+/// admissions, even one with the same number.
+#[test]
+fn a_handoff_is_used_only_by_its_own_cap() {
+    use crate::transport::egress_cap::AdmissionWaiter;
+    use quinn::AsyncUdpSocket;
+    use std::task::Context;
+    let time = VirtualTime::new();
+    let net = crate::transport::test_net::subnet();
+    let target: SocketAddr = net.addr(3);
+    let (x, _x_demux) = scripted(
+        net.addr(1),
+        SendMode::Send,
+        Vec::new(),
+        Some((1_000_000, &time)),
+    );
+    let (y, y_demux) = scripted(
+        net.addr(2),
+        SendMode::Send,
+        Vec::new(),
+        Some((1_000_000, &time)),
+    );
+    let y_cap = y_demux.egress_cap().unwrap();
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut x_poller = x.clone().create_io_poller();
+    assert!(x_poller.as_mut().poll_writable(&mut cx).is_ready());
+    // The first admission on each cap: the same number.
+    let mut y_waiter = AdmissionWaiter::default();
+    assert!(y_cap.poll_admit(1200, &mut y_waiter, &mut cx).is_ready());
+    let y_id = y_waiter.admission().unwrap();
+    y.try_send(&transmit(&[0xC0; 1200], target)).unwrap();
+    assert!(
+        y_cap.admission_outstanding(y_id),
+        "Y's send must not use X's handoff as Y's admission"
+    );
+}
+
+/// Connect `a` to `b` on `pair` and return both connections.
+async fn connected(pair: &Pair) -> (QuicConnection, QuicConnection) {
+    let permit = pair
+        .b
+        .allow_peer(pair.a_addr, pair.a_keys.public())
+        .expect("allow-set has room");
+    let (a, b) = (pair.a.clone(), pair.b.clone());
+    let (b_addr, b_key) = (pair.b_addr, pair.b_key());
+    let result = drive(&pair.time, Duration::from_secs(30), async move {
+        let (client, server) = tokio::join!(a.connect(b_addr, &b_key), async {
+            b.accept()
+                .await
+                .expect("an incoming attempt")
+                .establish()
+                .await
+        });
+        (
+            client.expect("client handshake"),
+            server.expect("server accepted"),
+        )
+    })
+    .await;
+    drop(permit);
+    result
+}
+
+/// A path's final report must not regrow the per-peer entry of a peer whose
+/// connection is gone, and the tick report must count what the connection's
+/// streams read, once (#6301). Private metrics, so no other test is in them.
+#[test]
+fn a_path_report_counts_stream_reads_per_peer_on_ticks_and_cumulative_on_drop() {
+    use crate::transport::metrics::TransportMetrics;
+    use crate::transport::quic::path::inbound::ConnRanges;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let rig = pair("quic-wire-report", net.addr(1), net.addr(2), None).await;
+        let (_client, server) = connected(&rig).await;
+        let wire: &'static TransportMetrics = Box::leak(Box::new(TransportMetrics::new()));
+        let node: &'static crate::transport::metrics::QuicDataCounters =
+            Box::leak(Box::new(crate::transport::metrics::QuicDataCounters::new()));
+        let ranges = Arc::new(ConnRanges::new(1000, 64));
+        let mut report = super::recycle::PathReport::new(
+            server.inner().clone(),
+            node,
+            0,
+            None,
+            super::recycle::Carrying {
+                now: Arc::default(),
+                at_end: Arc::default(),
+            },
+        )
+        .with_wire(wire)
+        .with_read(ranges.clone());
+        ranges.note_read(1000);
+        report.report(Some(1));
+        assert_eq!(wire.cumulative_bytes_received(), 1000);
+        assert_eq!(wire.peer_bytes(rig.a_addr), Some((0, 1000)));
+        report.report(Some(2));
+        assert_eq!(wire.cumulative_bytes_received(), 1000, "counted once");
+        ranges.note_read(500);
+        drop(report);
+        assert_eq!(
+            wire.cumulative_bytes_received(),
+            1500,
+            "the final report counts"
+        );
+        assert_eq!(
+            wire.peer_bytes(rig.a_addr),
+            Some((0, 1000)),
+            "the final report leaves the per-peer table alone"
+        );
+        assert_eq!(wire.cumulative_bytes_sent(), 0, "sent is the socket's");
+    })
+}
+
+/// DATA_BLOCKED and STREAM_DATA_BLOCKED frames this side sent.
+fn blocked_frames(connection: &QuicConnection) -> u64 {
+    let tx = connection.inner().stats().frame_tx;
+    tx.data_blocked + tx.stream_data_blocked
+}
+
+/// The credit rule (`recycle::CreditWatch`) depends on quinn sending a
+/// DATA_BLOCKED or STREAM_DATA_BLOCKED frame when a write is blocked by the
+/// peer's flow-control limit, and none when it is held by this side's own
+/// send window. Pinned on a real connection, so a quinn version that changes
+/// either fails here instead of silently disabling the rule.
+#[test]
+fn quinn_reports_a_write_blocked_by_the_peers_credit_and_only_that() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        // Held by the peer's credit: the receiver reads nothing, and this
+        // side's send window is far above the peer's credit.
+        let net = crate::transport::test_net::subnet();
+        let credit = pair("quic-blocked-credit", net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&credit).await;
+        client.inner().set_send_window(8 * MIB as u64);
+        let (raw, time) = (client.inner().clone(), credit.time.clone());
+        let blocked = drive(&credit.time, Duration::from_secs(30), async move {
+            let mut send = raw.open_uni().await.expect("open");
+            let writer = tokio::spawn(async move {
+                // Twice the peer's whole credit (`TEST_WINDOW`).
+                send.write_all(&payload(2 * TEST_WINDOW as usize))
+                    .await
+                    .ok();
+                send
+            });
+            let _recv = server.inner().accept_uni().await.expect("accept");
+            time.sleep(Duration::from_secs(5)).await;
+            writer.abort();
+            blocked_frames(&client)
+        })
+        .await;
+        assert!(blocked > 0, "a write held by the peer's credit is reported");
+
+        // Held by this side's send window only: the receiver reads at once
+        // and its window is far above this side's send window.
+        let net = crate::transport::test_net::subnet();
+        let own = pair("quic-blocked-own", net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&own).await;
+        server
+            .inner()
+            .set_receive_window(quinn::VarInt::from_u32(8 * MIB as u32));
+        client.inner().set_send_window(8 * 1024);
+        let raw = client.inner().clone();
+        let (written, read) = drive(&own.time, Duration::from_secs(120), async move {
+            let mut send = raw.open_uni().await.expect("open");
+            tokio::join!(
+                async {
+                    send.write_all(&payload(MIB)).await.expect("write");
+                    send.finish().expect("finish");
+                    blocked_frames(&client)
+                },
+                async {
+                    let mut recv = server.inner().accept_uni().await.expect("accept");
+                    recv.read_to_end(2 * MIB).await.expect("read").len()
+                }
+            )
+        })
+        .await;
+        assert_eq!(read, MIB, "premise: the whole stream arrived");
+        assert_eq!(
+            written, 0,
+            "a write held by this side's send window is not reported"
+        );
+    })
+}
+
+/// A sample of `connection` as the acknowledgement watch takes it, with
+/// `writers` as the path's sends still writing.
+fn ack_sample(
+    connection: &QuicConnection,
+    writers: &super::recycle::Writers,
+) -> super::recycle::AckSample {
+    super::recycle::AckSample::of(connection.inner(), &connection.cap_holds(), writers)
+        .expect("a CappedCubic controller")
+}
+
+/// Feed an acknowledgement watch a sample of `connection` every
+/// `ACK_WATCH_TICK` on `time` for `ticks` ticks; why and after how many
+/// ticks it said close, if it did.
+async fn watch_for(
+    connection: &QuicConnection,
+    writers: &super::recycle::Writers,
+    time: &VirtualTime,
+    ticks: u32,
+) -> Option<(u32, super::recycle::Stall)> {
+    use super::recycle::{ACK_WATCH_TICK, ACK_WATCH_WINDOW, AckWatch};
+    let mut watch = AckWatch::new(ACK_WATCH_WINDOW, ack_sample(connection, writers), false);
+    for tick in 1..=ticks {
+        time.sleep(ACK_WATCH_TICK).await;
+        if watch.observe(time.now_nanos(), ack_sample(connection, writers)) {
+            return Some((tick, watch.stall().expect("a reason")));
+        }
+    }
+    None
+}
+
+/// The credit rule (`recycle::CreditWatch`) on real connections. A peer that
+/// acknowledges everything but returns no credit is closed as credit-starved
+/// within a window of the block. One that returns credit far below the floor
+/// rate (it reads 4 KiB every 200 ms, 20 KiB/s) is closed too, though later:
+/// quinn returns a slow reader's credit in large steps, about one every 13 s
+/// here, and a window holding a step is at the floor rate, so the close comes
+/// in the first window between two steps. A sender held back by its congestion window (100 ms round trips
+/// and 20% loss) while also blocked by the peer's credit, because it buffered
+/// more than the credit, is not, although its acknowledged rate is under the
+/// floor rate too: quinn reports its batches as not application-limited.
+#[test]
+fn the_credit_rule_on_real_connections() {
+    bounded(|| async move {
+        use super::recycle::{FLOOR_RATE_BYTES_PER_SEC, Stall, Writers};
+        let _seed = GlobalRng::seed_guard(SEED);
+        // A credit-starved sender on its own pair, watched from before its
+        // first write (as a path's watch runs from the path's start: quinn
+        // sends one blocked frame per limit, which the watch must see).
+        // `read_every` is how often the peer reads 4 KiB, if it reads.
+        let starved = |name: &'static str, read_every: Option<Duration>| async move {
+            let net = crate::transport::test_net::subnet();
+            let pair = pair(name, net.addr(1), net.addr(2), None).await;
+            let (client, server) = connected(&pair).await;
+            client.inner().set_send_window(8 * MIB as u64);
+            let (raw, time) = (client.inner().clone(), pair.time.clone());
+            let writers = Arc::new(Writers::default());
+            let writing = writers.start();
+            let result = drive(&pair.time, Duration::from_secs(300), async move {
+                let writer = tokio::spawn(async move {
+                    let mut send = raw.open_uni().await.expect("open");
+                    send.write_all(&payload(4 * TEST_WINDOW as usize))
+                        .await
+                        .ok();
+                    send
+                });
+                let reader = tokio::spawn({
+                    let time = time.clone();
+                    async move {
+                        let mut recv = server.inner().accept_uni().await.expect("accept");
+                        let Some(every) = read_every else {
+                            return std::future::pending::<()>().await;
+                        };
+                        loop {
+                            recv.read_chunk(4096, false).await.ok();
+                            time.sleep(every).await;
+                        }
+                    }
+                });
+                let result = watch_for(&client, &writers, &time, 30).await;
+                assert!(blocked_frames(&client) > 0, "premise: blocked by credit");
+                reader.abort();
+                writer.abort();
+                result
+            })
+            .await;
+            drop(writing);
+            result
+        };
+        let none = starved("quic-credit-none", None).await;
+        assert!(
+            matches!(none, Some((tick, Stall::CreditStarved)) if tick <= 6),
+            "a peer returning no credit is credit-starved within a window: {none:?}"
+        );
+        let slow = starved("quic-credit-slow", Some(Duration::from_millis(200))).await;
+        assert!(
+            matches!(slow, Some((tick, Stall::CreditStarved)) if tick <= 20),
+            "a peer returning credit at 20 KiB/s is credit-starved: {slow:?}"
+        );
+
+        let network = "quic-cwnd-held";
+        let net = crate::transport::test_net::subnet();
+        let cwnd = pair(network, net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&cwnd).await;
+        client.inner().set_send_window(8 * MIB as u64);
+        let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        crate::transport::in_memory_socket::set_packet_delivery_callback(
+            network,
+            Some(Arc::new(move |_, _, _, _| {
+                let n = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n % 7 == 6 {
+                    crate::transport::in_memory_socket::PacketDeliveryDecision::Drop
+                } else {
+                    crate::transport::in_memory_socket::PacketDeliveryDecision::DelayedDelivery(
+                        Duration::from_millis(200),
+                    )
+                }
+            })),
+        );
+        let (raw, time) = (client.inner().clone(), cwnd.time.clone());
+        let writers = Arc::new(Writers::default());
+        let writing = writers.start();
+        let (held, blocked, acked, congestion_limited) =
+            drive(&cwnd.time, Duration::from_secs(300), async move {
+                let mut send = raw.open_uni().await.expect("open");
+                let writer = tokio::spawn(async move {
+                    // More than the peer's credit, so quinn buffers up to it
+                    // and blocks on it while the congestion window drains it.
+                    send.write_all(&payload(4 * TEST_WINDOW as usize))
+                        .await
+                        .ok();
+                    send
+                });
+                let reader = tokio::spawn(async move {
+                    let mut recv = server.inner().accept_uni().await.expect("accept");
+                    while let Ok(Some(_)) = recv.read_chunk(64 * 1024, false).await {}
+                });
+                let before = ack_sample(&client, &writers);
+                let held = watch_for(&client, &writers, &time, 15).await;
+                let after = ack_sample(&client, &writers);
+                reader.abort();
+                writer.abort();
+                (
+                    held,
+                    blocked_frames(&client),
+                    after.acked_bytes() - before.acked_bytes(),
+                    after.congestion_limited_batches() - before.congestion_limited_batches(),
+                )
+            })
+            .await;
+        drop(writing);
+        crate::transport::in_memory_socket::set_packet_delivery_callback(network, None);
+        assert!(blocked > 0, "premise: blocked by the peer's credit too");
+        assert!(
+            congestion_limited > 0,
+            "premise: held by the congestion window"
+        );
+        assert!(
+            acked < FLOOR_RATE_BYTES_PER_SEC * 30,
+            "premise: under the floor rate, {acked} B in 30 s"
+        );
+        assert_eq!(
+            held, None,
+            "a congestion-limited sender is not credit-starved"
+        );
+    })
+}
+
+/// The credit rule's congestion test (`recycle::CreditWatch`) rests on
+/// quinn's application-limited flag on each batch of acknowledgements: a
+/// sender whose data its congestion window holds back reports batches that
+/// are not application-limited, and one blocked by the peer's credit reports
+/// application-limited batches between the peer's credit steps. A step larger
+/// than the congestion window holds data back for a moment, so some batches
+/// of a credit-blocked sender are not (2 of 5 when measured); those intervals
+/// are not counted, and the rest are. Pinned on real connections as a
+/// fraction of the batches, so a quinn version that changes the flag fails
+/// here.
+#[test]
+fn quinn_reports_application_limited_batches_as_the_credit_rule_needs() {
+    bounded(|| async move {
+        use super::recycle::Writers;
+        let _seed = GlobalRng::seed_guard(SEED);
+        let writers = Arc::new(Writers::default());
+        let net = crate::transport::test_net::subnet();
+        let credit = pair("quic-app-limited-credit", net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&credit).await;
+        client.inner().set_send_window(8 * MIB as u64);
+        let (raw, time) = (client.inner().clone(), credit.time.clone());
+        let (before, after) = drive(&credit.time, Duration::from_secs(120), async move {
+            let writer = tokio::spawn(async move {
+                let mut send = raw.open_uni().await.expect("open");
+                send.write_all(&payload(2 * TEST_WINDOW as usize))
+                    .await
+                    .ok();
+                send
+            });
+            let mut recv = server.inner().accept_uni().await.expect("accept");
+            time.sleep(Duration::from_secs(5)).await;
+            assert!(blocked_frames(&client) > 0, "premise: blocked by credit");
+            let before = ack_sample(&client, &writers);
+            for _ in 0..100 {
+                recv.read_chunk(4096, false).await.ok();
+                time.sleep(Duration::from_millis(200)).await;
+            }
+            let after = ack_sample(&client, &writers);
+            writer.abort();
+            (before, after)
+        })
+        .await;
+        let batches = after.batches() - before.batches();
+        let held = after.congestion_limited_batches() - before.congestion_limited_batches();
+        assert!(batches > 0, "premise: acknowledgements came while blocked");
+        assert!(
+            2 * held <= batches,
+            "credit-blocked: {held} of {batches} batches not application-limited"
+        );
+
+        let network = "quic-app-limited-cwnd";
+        let net = crate::transport::test_net::subnet();
+        let cwnd = pair(network, net.addr(1), net.addr(2), None).await;
+        let (client, server) = connected(&cwnd).await;
+        client.inner().set_send_window(8 * MIB as u64);
+        crate::transport::in_memory_socket::set_packet_delivery_callback(
+            network,
+            Some(Arc::new(|_, _, _, _| {
+                crate::transport::in_memory_socket::PacketDeliveryDecision::DelayedDelivery(
+                    Duration::from_millis(50),
+                )
+            })),
+        );
+        let raw = client.inner().clone();
+        let writers = Arc::new(Writers::default());
+        let (before, after, blocked) = drive(&cwnd.time, Duration::from_secs(120), async move {
+            let before = ack_sample(&client, &writers);
+            let mut send = raw.open_uni().await.expect("open");
+            tokio::join!(
+                async {
+                    send.write_all(&payload(MIB)).await.expect("write");
+                    send.finish().expect("finish");
+                },
+                async {
+                    let mut recv = server.inner().accept_uni().await.expect("accept");
+                    recv.read_to_end(2 * MIB).await.expect("read");
+                }
+            );
+            (
+                before,
+                ack_sample(&client, &writers),
+                blocked_frames(&client),
+            )
+        })
+        .await;
+        crate::transport::in_memory_socket::set_packet_delivery_callback(network, None);
+        let batches = after.batches() - before.batches();
+        let held = after.congestion_limited_batches() - before.congestion_limited_batches();
+        assert_eq!(blocked, 0, "premise: never blocked by credit");
+        assert!(
+            2 * held > batches,
+            "cwnd-held: only {held} of {batches} batches not application-limited"
+        );
+    })
+}
+
+/// A bind reports `up` when it built the endpoint, and otherwise why not: an
+/// aborting build is refused before the socket is touched, so its failure is
+/// the abort, and any other failure is the bind.
+#[test]
+fn a_bind_reports_up_or_why_it_failed() {
+    use crate::transport::metrics::QuicEndpointState;
+    assert_eq!(super::bound_state(true, true), QuicEndpointState::Up);
+    assert_eq!(super::bound_state(false, true), QuicEndpointState::Up);
+    assert_eq!(super::bound_state(true, false), QuicEndpointState::OffBind);
+    assert_eq!(
+        super::bound_state(false, false),
+        QuicEndpointState::OffAbort
+    );
+}
+
+/// The bind records its outcome as the endpoint state, in code (not a
+/// comment) inside `bind_or_warn_checked`, for every result: `up` on a node
+/// with a healthy endpoint is the figure this state exists to measure. A
+/// source pin, because a test on the process-global metrics would race other
+/// tests' endpoints under `cargo test`.
+#[test]
+fn the_bind_records_its_endpoint_state() {
+    let source = include_str!("../quic.rs");
+    let signature = "    fn bind_or_warn_checked<";
+    assert_eq!(
+        source.matches(signature).count(),
+        1,
+        "one bind_or_warn_checked"
+    );
+    let start = source.find(signature).expect("found above");
+    // The tests are a separate file (`quic/tests.rs`), so the one match is
+    // the production function, not text in a test.
+    let end = start
+        + source[start..]
+            .find("\n    }\n")
+            .expect("the function ends");
+    let flat: String = source[start..end]
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+        .collect::<String>()
+        .split_whitespace()
+        .collect();
+    let record = flat
+        .find("TRANSPORT_METRICS.set_quic_endpoint_state(bound_state(unwinds,result.is_ok()));")
+        .expect("the bind records its state");
+    let branch = flat
+        .find("matchresult{")
+        .expect("the bind matches its result");
+    assert!(
+        record < branch,
+        "recorded before the result is used, for both arms"
+    );
+}
+
+/// A real QUIC handshake under `server_tls_proven`: two clients with
+/// different keys connect through ONE server configuration, each is
+/// accepted, the key read from each connection (`proven_client_key`) is that
+/// client's own, and the ALPN agreed is the native one. A verifier that kept
+/// the first client's key would refuse the second.
+#[test]
+fn a_proven_server_config_accepts_each_client_by_its_own_key() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-identity-proven", net.addr(1), net.addr(2), None).await;
+        // The attempt reaches `accept` only from an allowed address; the key
+        // it is allowed with is not used by this server configuration.
+        let _permit = pair.b.allow_peer(pair.a_addr, &pair.a_key()).unwrap();
+        let shared = Arc::new(pair.b.identity.server_tls_proven().unwrap());
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let second_keys = TransportKeypair::new();
+        let second = Arc::new(QuicIdentity::new(&second_keys).unwrap());
+        let clients = [
+            (&pair.a.identity, pair.a_keys.public()),
+            (&second, second_keys.public()),
+        ];
+        for (identity, expected) in clients {
+            let tls = identity
+                .client_tls_for(&server_peer, config::Alpn::Native)
+                .unwrap();
+            let (client, server) = attempt(
+                &pair.time,
+                &pair.a,
+                &pair.b,
+                pair.b_addr,
+                (pair.a.client_config(Arc::new(tls)), server_peer.clone()),
+                ServerTls::Shared(shared.clone()),
+            )
+            .await;
+            let client = client.expect("the client connects");
+            let server = server.expect("the server accepts");
+            let proven = super::identity::proven_client_key(server.inner())
+                .expect("the connection carries the proven key");
+            assert_eq!(proven.transport_key(), expected);
+            let protocol = server
+                .inner()
+                .handshake_data()
+                .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+                .and_then(|data| data.protocol);
+            assert_eq!(protocol.as_deref(), Some(config::NATIVE_ALPN));
+            client.inner().close(0u32.into(), b"");
+            server.inner().close(0u32.into(), b"");
+        }
+    })
+}
+
+/// Turn gateway admission on for `endpoint` with room for 64 paths' worth of
+/// joiners, as the hub does with the node's path permits.
+fn enable_admission(endpoint: &QuicEndpoint, time: VirtualTime) -> bool {
+    endpoint.attach_joiner_cap(super::upgrade::policy::QuicPathPermits::new(64));
+    endpoint.enable_gateway_admission(time)
+}
+
+/// What a client's native dial to `server` gave, and what `server`'s
+/// accept loop made of the attempts it read, for the admission tests.
+async fn native_dial_to_gateway(
+    time: &VirtualTime,
+    client: &QuicEndpoint,
+    server: &QuicEndpoint,
+    server_addr: SocketAddr,
+    server_key: &TransportPublicKey,
+    limit: Duration,
+) -> (
+    Result<QuicConnection, QuicConnectError>,
+    Option<Result<QuicConnection, super::JoinerError>>,
+) {
+    let server_peer = PeerKey::of(server_key).unwrap();
+    let tls = client
+        .identity
+        .client_tls_for(&server_peer, config::Alpn::Native)
+        .unwrap();
+    let client_config = client.client_config(Arc::new(tls));
+    let (client, server) = (client.clone(), server.clone());
+    drive(time, limit, async move {
+        let accept = async {
+            match server.accept_attempt().await {
+                Some(super::EndpointAttempt::Joiner(joiner)) => Some(
+                    joiner
+                        .establish()
+                        .await
+                        .map(|(connection, _charge)| connection),
+                ),
+                Some(super::EndpointAttempt::Allowed(_)) => {
+                    panic!("the client was never allowed")
+                }
+                None => None,
+            }
+        };
+        let dial = client.connect_with(server_addr, client_config, server_peer);
+        tokio::join!(dial, accept)
+    })
+    .await
+}
+
+/// With gateway admission on, a client the gateway was never told about
+/// joins natively: its first Initial is answered with a Retry, the second is
+/// admitted, and the handshake proves the client's own transport key, which
+/// becomes the connection's peer key. The client's address is on the
+/// allow-set for the connection's life.
+#[test]
+fn a_gateway_with_admission_accepts_a_native_join_from_an_unknown_source() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-join", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        assert!(
+            !enable_admission(&pair.b, pair.time.clone()),
+            "once per endpoint"
+        );
+        let (dialled, joined) = native_dial_to_gateway(
+            &pair.time,
+            &pair.a,
+            &pair.b,
+            pair.b_addr,
+            pair.b_keys.public(),
+            Duration::from_secs(30),
+        )
+        .await;
+        let client = dialled.expect("the client connects");
+        let server = joined
+            .expect("an admitted joiner")
+            .expect("the handshake proves a key");
+        assert_eq!(server.peer_key().transport_key(), pair.a_keys.public());
+        // The gateway's first answer was a Retry (long header, type 3), and it
+        // sent exactly one: the token-bearing second Initial was admitted.
+        let from_gateway: Vec<Vec<u8>> = pair
+            .sent()
+            .into_iter()
+            .filter(|sent| sent.from == pair.b_addr && sent.to == pair.a_addr)
+            .map(|sent| sent.bytes)
+            .collect();
+        let is_retry = |bytes: &[u8]| bytes[0] & 0x80 != 0 && (bytes[0] & 0x30) >> 4 == 3;
+        assert!(is_retry(&from_gateway[0]), "the first answer is a Retry");
+        assert_eq!(from_gateway.iter().filter(|b| is_retry(b)).count(), 1);
+        let protocol = server
+            .inner()
+            .handshake_data()
+            .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.protocol);
+        assert_eq!(
+            protocol.as_deref(),
+            Some(config::NATIVE_ALPN),
+            "native only"
+        );
+        assert!(
+            pair.b_socket.is_quic_source_allowed(pair.a_addr),
+            "the joiner's address is on the allow-set while it is connected"
+        );
+        assert_eq!(
+            pair.b.admission.get().expect("enabled").decisions.tracked(),
+            1,
+            "a join whose handshake started keeps its admission"
+        );
+        drop(server);
+        drop(client);
+    })
+}
+
+/// Without admission, the same dial reaches nothing: the attempt from a
+/// source nobody named is never handed to the accept loop as a joiner, and
+/// the demux drops it.
+#[test]
+fn without_admission_a_native_dial_from_an_unknown_source_gets_nothing() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-off", net.addr(1), net.addr(2), None).await;
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = pair
+            .a
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (a, b_addr, time) = (pair.a.clone(), pair.b_addr, pair.time.clone());
+        let dialled = drive(&pair.time, Duration::from_secs(60), async move {
+            time.timeout(Duration::from_secs(10), async move {
+                a.connect_with(b_addr, client_config, server_peer).await
+            })
+            .await
+        })
+        .await;
+        assert!(
+            !matches!(dialled, Some(Ok(_))),
+            "nothing answers within 10 s"
+        );
+        assert!(
+            pair.b_socket
+                .quic_outcome_count(crate::transport::metrics::QuicIngressOutcome::NotAllowed)
+                > 0,
+            "the Initials were dropped as not allowed"
+        );
+        assert_eq!(
+            pair.b_socket
+                .quic_outcome_count(crate::transport::metrics::QuicIngressOutcome::Forwarded),
+            0,
+            "and none reached the endpoint"
+        );
+    })
+}
+
+/// A second validated attempt from the same address within a second is
+/// ignored. Driven through the accept path directly: two clients on one
+/// address are not possible on the simulated network, so this checks the
+/// decision the accept loop applies, on the endpoint's own admission.
+#[test]
+fn a_gateways_admission_decides_on_the_endpoints_clock() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-clock", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        use super::admission::tests::{DecideKept, Verdict};
+        let admission = &pair.b.admission.get().expect("enabled").decisions;
+        let from = pair.a_addr;
+        assert_eq!(admission.decide_kept(from, true), Verdict::Admit);
+        assert_eq!(admission.decide_kept(from, true), Verdict::ThrottledAddress);
+        pair.time.advance(Duration::from_secs(1));
+        assert_eq!(
+            admission.decide_kept(from, true),
+            Verdict::Admit,
+            "a second on the endpoint's virtual clock"
+        );
+    })
+}
+
+/// The gateway's whole join as the test-only `driver::join_gateway` runs it:
+/// handshake and Hello exchange within the window, then a close at the hook
+/// counted as `joined` (production hands the connection to the node instead). A client that never
+/// sends its Hello ends as `hello_failed` once the window is over.
+#[test]
+fn an_admitted_join_exchanges_hellos_and_is_closed_at_the_hook() {
+    use super::upgrade::driver::join_gateway;
+    use crate::transport::metrics::GatewayAdmission;
+    for client_sends_hello in [true, false] {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair("quic-admission-hello", net.addr(1), net.addr(2), None).await;
+            assert!(enable_admission(&pair.b, pair.time.clone()));
+            let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+            let tls = pair
+                .a
+                .identity
+                .client_tls_for(&server_peer, config::Alpn::Native)
+                .unwrap();
+            let client_config = pair.a.client_config(Arc::new(tls));
+            let (a, b, b_addr, time) = (
+                pair.a.clone(),
+                pair.b.clone(),
+                pair.b_addr,
+                pair.time.clone(),
+            );
+            let (client, joined) = drive(&pair.time, Duration::from_secs(60), async move {
+                let client = async {
+                    let connection = a
+                        .connect_with(b_addr, client_config, server_peer)
+                        .await
+                        .expect("the client connects");
+                    if client_sends_hello {
+                        let own = super::native::setup::own_hello(b_addr, 0);
+                        let hello = super::native::exchange::exchange(
+                            &connection,
+                            &own,
+                            true,
+                            &time,
+                            Duration::from_secs(8),
+                        )
+                        .await;
+                        assert!(hello.is_ok(), "{hello:?}");
+                    }
+                    connection
+                };
+                let server = async {
+                    match b.accept_attempt().await {
+                        Some(super::EndpointAttempt::Joiner(joiner)) => {
+                            join_gateway(joiner, &time).await
+                        }
+                        Some(super::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("an admitted joiner")
+                        }
+                    }
+                };
+                tokio::join!(client, server)
+            })
+            .await;
+            if client_sends_hello {
+                assert_eq!(joined, GatewayAdmission::Joined);
+                let closed = drive(&pair.time, Duration::from_secs(10), async move {
+                    client.inner().closed().await
+                })
+                .await;
+                assert!(
+                    matches!(&closed, quinn::ConnectionError::ApplicationClosed(close)
+                        if close.error_code == QuicCloseCode::NodeDroppedPeer.code().into()),
+                    "{closed:?}"
+                );
+            } else {
+                assert_eq!(joined, GatewayAdmission::HelloFailed);
+            }
+        })
+    }
+}
+
+/// The gateway keeps the connection open until its Hello is acknowledged: a
+/// close stops retransmission, so with the gateway's first transmissions lost
+/// (everything it sends is dropped for a while after the handshake) a join
+/// that closed as soon as the exchange returned would leave the client with
+/// no Hello while counting `joined`. Here the client gets its Hello, by
+/// retransmission, and the join still counts as `joined`.
+#[test]
+fn a_gateway_hello_lost_at_first_is_retransmitted_before_the_join_closes() {
+    use super::upgrade::driver::join_gateway;
+    use crate::transport::metrics::GatewayAdmission;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-hello-lost", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = pair
+            .a
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        let muted = pair.b_muted.clone();
+        let (hello, joined) = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let connection = a
+                    .connect_with(b_addr, client_config, server_peer)
+                    .await
+                    .expect("the client connects");
+                // The gateway's Hello is sent after the handshake finishes,
+                // which needs this side's last flight: mute from here.
+                muted.store(true, std::sync::atomic::Ordering::SeqCst);
+                let heal = async {
+                    time.sleep(Duration::from_millis(500)).await;
+                    muted.store(false, std::sync::atomic::Ordering::SeqCst);
+                };
+                let own = super::native::setup::own_hello(b_addr, 0);
+                let (hello, ()) = tokio::join!(
+                    super::native::exchange::exchange(
+                        &connection,
+                        &own,
+                        true,
+                        &time,
+                        Duration::from_secs(8),
+                    ),
+                    heal
+                );
+                hello
+            };
+            let server = async {
+                match b.accept_attempt().await {
+                    Some(super::EndpointAttempt::Joiner(joiner)) => {
+                        join_gateway(joiner, &time).await
+                    }
+                    Some(super::EndpointAttempt::Allowed(_)) | None => {
+                        panic!("an admitted joiner")
+                    }
+                }
+            };
+            tokio::join!(client, server)
+        })
+        .await;
+        assert!(hello.is_ok(), "the client's exchange: {hello:?}");
+        assert_eq!(joined, GatewayAdmission::Joined);
+    })
+}
+
+/// An admission whose attempt cannot be accepted is given back: with the
+/// gateway's allow-set full, the client's validated attempt is admitted and
+/// then dropped, and the record is empty again (the address and the node's
+/// rate are as before), so the client gets nothing and costs nothing.
+#[test]
+fn an_admission_refused_by_a_full_allow_set_is_given_back() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-allow-full", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let max = crate::transport::demux::QUIC_ALLOWED_SOURCES_MAX;
+        // Allow-set entries only: never bound, sent to, or read from a log.
+        let filler = |i: usize| SocketAddr::from(([10, 252, (i >> 8) as u8, i as u8], 1)); // test_net: exempt (allow-set filler)
+        let fillers: Vec<_> = (0..max)
+            .map(|i| pair.b_socket.allow_quic_source(filler(i)).expect("room"))
+            .collect();
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = pair
+            .a
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        let decided = drive(&pair.time, Duration::from_secs(60), async move {
+            let dial = time.timeout(Duration::from_secs(10), async move {
+                a.connect_with(b_addr, client_config, server_peer).await
+            });
+            // The accept loop: every attempt is a Retry or refused, so none
+            // comes out before the dial gives up.
+            let accept = time.timeout(Duration::from_secs(10), async move {
+                b.accept_attempt().await.map(super::EndpointAttempt::ignore)
+            });
+            let (dialled, accepted) = tokio::join!(dial, accept);
+            (matches!(dialled, Some(Ok(_))), accepted.is_some())
+        })
+        .await;
+        assert_eq!(decided, (false, false), "nothing was accepted");
+        assert_eq!(
+            pair.b.admission.get().expect("enabled").decisions.tracked(),
+            0,
+            "the admission was given back"
+        );
+        drop(fillers);
+    })
+}
+
+/// An admitted joiner dropped before its handshake starts (the accept
+/// queue or the join queue full, or the node stopping, all drop it the same
+/// way) gives its admission back; one whose handshake started keeps it.
+#[test]
+fn a_dropped_joiner_gives_its_admission_back() {
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-admission-dropped", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let server_peer = PeerKey::of(pair.b_keys.public()).unwrap();
+        let tls = pair
+            .a
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = pair.a.client_config(Arc::new(tls));
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        let tracked = drive(&pair.time, Duration::from_secs(60), async move {
+            let dial = time.timeout(Duration::from_secs(10), async move {
+                a.connect_with(b_addr, client_config, server_peer).await
+            });
+            let accept = async {
+                let tracked = || b.admission.get().expect("enabled").decisions.tracked();
+                let Some(super::EndpointAttempt::Joiner(joiner)) = b.accept_attempt().await else {
+                    panic!("an admitted joiner");
+                };
+                let held = tracked();
+                joiner.ignore();
+                (held, tracked())
+            };
+            tokio::join!(dial, accept).1
+        })
+        .await;
+        assert_eq!(
+            tracked,
+            (1, 0),
+            "recorded while held, given back when dropped"
+        );
+    })
+}
+
+/// A client config for a native dial from `client` to the gateway whose
+/// transport key is `server_key`.
+fn native_client_config(
+    client: &QuicEndpoint,
+    server_key: &TransportPublicKey,
+) -> (quinn::ClientConfig, PeerKey) {
+    let server_peer = PeerKey::of(server_key).unwrap();
+    let tls = client
+        .identity
+        .client_tls_for(&server_peer, config::Alpn::Native)
+        .unwrap();
+    (client.client_config(Arc::new(tls)), server_peer)
+}
+
+/// Item 5 (joiners inside the connection cap): a native joiner takes a
+/// handshake-phase charge from its admission and gives it back at the first
+/// of the exits. Each exit is a row: the joiner is dropped before its
+/// handshake (`ignored`), the handshake fails (`handshake_failed`), the
+/// handshake cannot finish within the window (`window_elapsed`), the Hello
+/// does not arrive in time (`hello_failed`), and the join completes and the
+/// connection is closed (`closed`). A promoted joiner (`promoted`) is
+/// re-charged at the full rate instead.
+#[test]
+fn a_joiner_is_charged_from_admission_and_released_at_each_exit() {
+    use super::upgrade::driver::join_gateway;
+    use super::upgrade::policy::QuicPathPermits;
+    use crate::transport::metrics::GatewayAdmission;
+    for exit in [
+        "ignored",
+        "handshake_failed",
+        "window_elapsed",
+        "hello_failed",
+        "closed",
+        "promoted",
+    ] {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair("quic-joiner-cap-exits", net.addr(1), net.addr(2), None).await;
+            let cap = QuicPathPermits::new(3);
+            assert!(pair.b.attach_joiner_cap(cap.clone()));
+            assert!(pair.b.enable_gateway_admission(pair.time.clone()));
+            let wrong_key = TransportKeypair::new();
+            let dialed_key = if exit == "handshake_failed" {
+                wrong_key.public().clone()
+            } else {
+                pair.b_keys.public().clone()
+            };
+            let (client_config, server_peer) = native_client_config(&pair.a, &dialed_key);
+            let (a, b, b_addr, time, muted, cap) = (
+                pair.a.clone(),
+                pair.b.clone(),
+                pair.b_addr,
+                pair.time.clone(),
+                pair.b_muted.clone(),
+                cap.clone(),
+            );
+            let time_for_client = pair.time.clone();
+            let (held, outcome, after) = drive(&pair.time, Duration::from_secs(60), async move {
+                let client_time = time.clone();
+                let client = async move {
+                    let connection = a.connect_with(b_addr, client_config, server_peer).await;
+                    if let (Ok(connection), "hello_failed" | "closed" | "promoted") =
+                        (&connection, exit)
+                    {
+                        if exit != "hello_failed" {
+                            let own = super::native::setup::own_hello(b_addr, 0);
+                            drop(
+                                super::native::exchange::exchange(
+                                    connection,
+                                    &own,
+                                    true,
+                                    &client_time,
+                                    Duration::from_secs(8),
+                                )
+                                .await,
+                            );
+                        }
+                    }
+                    connection
+                };
+                let server = async {
+                    let Some(super::EndpointAttempt::Joiner(joiner)) = b.accept_attempt().await
+                    else {
+                        panic!("an admitted joiner");
+                    };
+                    let held = cap.joiners_in_use();
+                    let outcome = match exit {
+                        "ignored" => {
+                            joiner.ignore();
+                            None
+                        }
+                        "promoted" => {
+                            let (connection, charge) =
+                                joiner.establish().await.expect("established");
+                            let path = charge.promote().ok().expect("room at the full rate");
+                            let promoted = (cap.joiners_in_use(), cap.in_use());
+                            drop(connection);
+                            drop(path);
+                            assert_eq!(promoted, (0, 1), "re-charged as a path");
+                            None
+                        }
+                        "window_elapsed" => {
+                            muted.store(true, std::sync::atomic::Ordering::SeqCst);
+                            Some(join_gateway(joiner, &time).await)
+                        }
+                        _ => Some(join_gateway(joiner, &time).await),
+                    };
+                    (held, outcome, (cap.joiners_in_use(), cap.in_use()))
+                };
+                // The client of a join that ends early has nothing to wait for.
+                let client = time_for_client.timeout(Duration::from_secs(20), client);
+                let (_client, server) = tokio::join!(client, server);
+                server
+            })
+            .await;
+            assert_eq!(held, 1, "{exit}: charged from admission");
+            assert_eq!(after, (0, 0), "{exit}: released");
+            let want = match exit {
+                "ignored" | "promoted" => None,
+                "handshake_failed" | "window_elapsed" => Some(GatewayAdmission::HandshakeFailed),
+                "hello_failed" => Some(GatewayAdmission::HelloFailed),
+                _ => Some(GatewayAdmission::Joined),
+            };
+            assert_eq!(outcome, want, "{exit}");
+        })
+    }
+}
+
+/// The join window counts from the moment the hub queued the join, so time
+/// spent waiting for a join slot comes out of it: a join that waited past the
+/// window ends at once and gives its charge back, and one that waited part of
+/// it ends within the window as measured from the queueing, not from the
+/// start of its handshake.
+#[test]
+fn the_join_window_counts_from_queueing() {
+    use super::upgrade::driver::join_gateway;
+    use super::upgrade::policy::QuicPathPermits;
+    use crate::transport::metrics::GatewayAdmission;
+    // (seconds waited in the queue, wanted outcome, longest total from queueing)
+    for (waited, want, longest) in [
+        (9u64, GatewayAdmission::HandshakeFailed, 9u64),
+        (5, GatewayAdmission::HelloFailed, 9),
+    ] {
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair("quic-joiner-window", net.addr(1), net.addr(2), None).await;
+            let cap = QuicPathPermits::new(3);
+            assert!(pair.b.attach_joiner_cap(cap.clone()));
+            assert!(pair.b.enable_gateway_admission(pair.time.clone()));
+            let (client_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
+            let (a, b, b_addr, time) = (
+                pair.a.clone(),
+                pair.b.clone(),
+                pair.b_addr,
+                pair.time.clone(),
+            );
+            let (held, outcome, total, after) =
+                drive(&pair.time, Duration::from_secs(60), async move {
+                    let client = time.timeout(Duration::from_secs(30), async move {
+                        a.connect_with(b_addr, client_config, server_peer).await
+                    });
+                    let server = async {
+                        let Some(super::EndpointAttempt::Joiner(mut joiner)) =
+                            b.accept_attempt().await
+                        else {
+                            panic!("an admitted joiner");
+                        };
+                        let queued = time.now_nanos();
+                        joiner.stamp(queued);
+                        let held = cap.joiners_in_use();
+                        time.advance(Duration::from_secs(waited));
+                        let outcome = join_gateway(joiner, &time).await;
+                        let total = Duration::from_nanos(time.now_nanos() - queued);
+                        (held, outcome, total, cap.joiners_in_use())
+                    };
+                    tokio::join!(client, server).1
+                })
+                .await;
+            assert_eq!(held, 1, "charged while queued");
+            assert_eq!(outcome, want, "waited {waited} s");
+            assert!(
+                total <= Duration::from_secs(longest),
+                "waited {waited} s: held for {total:?} in all"
+            );
+            assert_eq!(after, 0, "released");
+        })
+    }
+}
+
+/// With no room in the cap a newcomer is ignored (no handshake, nothing
+/// recorded against the address or the rate), and once a joiner releases its
+/// charge the next one is admitted. Three paths of cap hold one joiner (a quarter of the cap).
+#[test]
+fn a_joiner_with_no_room_in_the_cap_is_ignored_until_one_is_released() {
+    use super::upgrade::policy::QuicPathPermits;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let mut pair = pair("quic-joiner-cap-full", net.addr(1), net.addr(2), None).await;
+        let (c, c_keys) = pair.third(net.addr(3)).await;
+        let _ = c_keys;
+        let cap = QuicPathPermits::new(3);
+        assert!(pair.b.attach_joiner_cap(cap.clone()));
+        assert!(pair.b.enable_gateway_admission(pair.time.clone()));
+        let (a_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
+        let (c_config, _) = native_client_config(&c, pair.b_keys.public());
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        let (first_held, second_admitted, ignored_count, third_admitted) =
+            drive(&pair.time, Duration::from_secs(120), async move {
+                let first_peer = server_peer.clone();
+                let second_peer = server_peer.clone();
+                let first_dial = tokio::spawn(async move {
+                    drop(a.connect_with(b_addr, a_config, first_peer).await);
+                });
+                let Some(super::EndpointAttempt::Joiner(first)) = b.accept_attempt().await else {
+                    panic!("the first joiner");
+                };
+                let first_held = cap.joiners_in_use();
+                let admitted_before = b.admission.get().expect("enabled").decisions.tracked();
+                // The second joiner finds the cap full.
+                let c2 = c.clone();
+                let second_dial = tokio::spawn({
+                    let c_config = c_config.clone();
+                    async move {
+                        drop(c2.connect_with(b_addr, c_config, second_peer).await);
+                    }
+                });
+                let second = time
+                    .timeout(Duration::from_secs(10), {
+                        let b = b.clone();
+                        async move { b.accept_attempt().await }
+                    })
+                    .await;
+                let second_admitted = second.is_some();
+                let ignored_count = (
+                    cap.joiners_in_use(),
+                    b.admission.get().expect("enabled").decisions.tracked() - admitted_before,
+                );
+                second_dial.abort();
+                // Releasing the first admits a newcomer.
+                first.ignore();
+                let c3 = c.clone();
+                let third_dial = tokio::spawn(async move {
+                    drop(c3.connect_with(b_addr, c_config, server_peer).await);
+                });
+                let third = time
+                    .timeout(Duration::from_secs(20), {
+                        let b = b.clone();
+                        async move { b.accept_attempt().await }
+                    })
+                    .await;
+                third_dial.abort();
+                first_dial.abort();
+                (
+                    first_held,
+                    second_admitted,
+                    ignored_count,
+                    matches!(third, Some(Some(super::EndpointAttempt::Joiner(_)))),
+                )
+            })
+            .await;
+        assert_eq!(first_held, 1);
+        assert!(!second_admitted, "no room: ignored");
+        assert_eq!(
+            ignored_count,
+            (1, 0),
+            "still one charge held, and the ignored attempt recorded nothing"
+        );
+        assert!(third_admitted, "admitted once the charge was released");
+    })
+}
+
+/// Off on an endpoint that was not given admission (a peer, or a test
+/// endpoint that did not ask): an unknown source is ignored whether
+/// or not the cap is attached, no joiner is ever charged, and the hub is
+/// what attaches the cap.
+#[test]
+fn with_admission_off_no_joiner_is_charged() {
+    use super::upgrade::policy::QuicPathPermits;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-joiner-cap-off", net.addr(1), net.addr(2), None).await;
+        let cap = QuicPathPermits::new(4);
+        assert!(pair.b.attach_joiner_cap(cap.clone()));
+        assert!(!pair.b.gateway_admission_enabled());
+        let (client_config, server_peer) = native_client_config(&pair.a, pair.b_keys.public());
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        let (dialed, attempt) = drive(&pair.time, Duration::from_secs(60), async move {
+            let dial = time.timeout(Duration::from_secs(10), async move {
+                a.connect_with(b_addr, client_config, server_peer).await
+            });
+            let accept = time.timeout(
+                Duration::from_secs(10),
+                async move { b.accept_attempt().await },
+            );
+            tokio::join!(dial, accept)
+        })
+        .await;
+        assert!(dialed.is_none() || dialed.is_some_and(|dial| dial.is_err()));
+        assert!(attempt.is_none(), "nothing reached the accept loop");
+        assert_eq!(cap.joiners_in_use(), 0);
+        assert_eq!(cap.in_use(), 0);
+    });
+    // The cap the joiners are charged against is the node's path permits:
+    // the hub attaches them when it is built, and the accept path charges
+    // before it puts the address on the allow-set.
+    // Source scrapes, bounded to the production bodies (a renamed or missing
+    // function fails them): the hub attaches the permits in
+    // `QuicUpgrades::new`, and `EndpointCore::admit` charges before it allows.
+    use crate::transport::demux::production_fn_body;
+    let new_body = production_fn_body(
+        include_str!("upgrade/driver.rs"),
+        "    pub(in crate::transport) fn new(\n        endpoint: QuicEndpoint,",
+    );
+    assert!(new_body.contains("endpoint.attach_joiner_cap(policy.permits().clone());"));
+    let admit = production_fn_body(
+        include_str!("../quic.rs"),
+        "    fn admit(&self, gate: &GatewayAdmission, incoming: quinn::Incoming)",
+    );
+    let charge = admit.find("try_acquire_joiner").expect("the charge");
+    let allow = admit
+        .find("self.sources.allow_joiner(remote)")
+        .expect("the allow");
+    assert!(charge < allow, "charged before the address is allowed");
+}
+
+/// The whole path on a gateway listener, as the node builds it: a test
+/// override turns admission on for this one listener (and the test checks
+/// it took: the endpoint admits and the join task is registered), the
+/// listener's demux, accept loop, attempt router and registered join task
+/// carry a native dial from an address nobody named through the handshake
+/// and the Hello exchange, and the join is handed to the node (phase B).
+#[test]
+fn a_gateway_listener_with_admission_hands_a_join_to_the_node() {
+    bounded(|| async move {
+        use crate::node::background_task_monitor::BackgroundTaskMonitor;
+        use crate::transport::connection_handler::{UdpTransportConfig, bind_udp_listener};
+        use crate::transport::quic::breaker::BreakerOutcome;
+        use crate::transport::quic::upgrade::policy::QuicPolicyConfig;
+        let _seed = GlobalRng::seed_guard(SEED);
+        let network = "quic-admission-listener";
+        let time = VirtualTime::new();
+        let _clock = Registration::time_source(network, time.clone());
+        let net = crate::transport::test_net::subnet();
+        let (gateway, client_addr) = (net.addr_port(1, 5100), net.addr_port(2, 5101));
+        let _gateway_net = Registration::address(gateway, network);
+        let _client_net = Registration::address(client_addr, network);
+        let _forced = super::admission::force_on_for_test(gateway);
+
+        let monitor = BackgroundTaskMonitor::new();
+        let registrar = monitor.late_registrar();
+        let wait = tokio::spawn(monitor.wait_for_any_exit());
+        let mut network_config: crate::config::NetworkApiConfig =
+            toml::from_str("").expect("default network config");
+        network_config.transport_quic = Some("prefer".to_string());
+        let gateway_keys = TransportKeypair::new();
+        let (outbound, mut inbound, listener) = bind_udp_listener::<SimulationSocket>(
+            gateway_keys.clone(),
+            gateway.ip(),
+            gateway.port(),
+            true,
+            UdpTransportConfig {
+                quic: Some(settings()),
+                quic_policy: Some(QuicPolicyConfig::new(
+                    &network_config,
+                    BreakerOutcome::NotConsulted,
+                )),
+                task_registrar: Some(registrar.clone()),
+                ..UdpTransportConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let endpoint = outbound.quic_endpoint().expect("an endpoint");
+        assert!(endpoint.gateway_admission_enabled(), "the override took");
+        assert!(
+            registrar.registered().contains(&"quic_gateway_joins"),
+            "{:?}",
+            registrar.registered()
+        );
+
+        let client_socket = Arc::new(DemuxSocket::wrap(
+            SimulationSocket::bind(client_addr).await.expect("sim bind"),
+            None,
+        ));
+        let client_keys = TransportKeypair::new();
+        let client = QuicEndpoint::bind(
+            client_socket.clone(),
+            client_addr,
+            time.clone(),
+            &settings(),
+            &client_keys,
+        )
+        .expect("client endpoint");
+        let pump = tokio::spawn({
+            let socket = client_socket.clone();
+            async move {
+                let mut buf = vec![0u8; MAX_RECV_PACKET_SIZE];
+                while socket.recv_classified(&mut buf).await.is_ok() {}
+            }
+        });
+        let server_peer = PeerKey::of(gateway_keys.public()).unwrap();
+        let tls = client
+            .identity
+            .client_tls_for(&server_peer, config::Alpn::Native)
+            .unwrap();
+        let client_config = client.client_config(Arc::new(tls));
+        let clock = time.clone();
+        let client_key = client_keys.public().clone();
+        let closed = drive(&time, Duration::from_secs(60), async move {
+            let connection = client
+                .connect_with(gateway, client_config, server_peer)
+                .await
+                .expect("the gateway admits the join");
+            let own = super::native::setup::own_hello(gateway, 0);
+            let hello = super::native::exchange::exchange(
+                &connection,
+                &own,
+                true,
+                &clock,
+                Duration::from_secs(8),
+            )
+            .await;
+            assert!(hello.is_ok(), "{hello:?}");
+            // The join reaches the node as an inbound connection with the
+            // key the client proved; the node dropping it closes it.
+            let handed = crate::transport::InboundAcceptor::next_connection(&mut inbound)
+                .await
+                .expect("the join is handed to the node");
+            assert_eq!(handed.native_joiner_key(), Some(client_key));
+            assert_eq!(handed.remote_addr(), client_addr);
+            drop(handed);
+            connection.inner().closed().await
+        })
+        .await;
+        assert!(
+            matches!(&closed, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code == QuicCloseCode::NodeDroppedPeer.code().into()),
+            "{closed:?}"
+        );
+        assert!(!wait.is_finished(), "no registered task ended");
+        pump.abort();
+        wait.abort();
+        listener.abort();
+        crate::transport::in_memory_socket::clear_quic_endpoint_clocks(network);
+    })
+}
+
+/// A joiner's native join (`setup::join_native`, phase B) reaches a gateway
+/// that admits joins and ends with both Hellos exchanged, the joiner the
+/// client whichever key is higher (the gateway admits a joiner only as the
+/// server), and without a single punch.
+#[test]
+fn a_native_join_reaches_an_admitting_gateway_whatever_the_key_order() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, join_native};
+    use super::upgrade::driver::join_gateway;
+    use crate::transport::demux::PUNCH_FIRST_BYTE;
+    use crate::transport::metrics::GatewayAdmission;
+    let joiner_higher = Arc::new(Mutex::new(Vec::new()));
+    for gateway_is_b in [true, false] {
+        let record = joiner_higher.clone();
+        bounded(move || async move {
+            let _seed = GlobalRng::seed_guard(SEED);
+            let net = crate::transport::test_net::subnet();
+            let pair = pair("quic-native-join", net.addr(1), net.addr(2), None).await;
+            let (joiner, gateway, gateway_addr, joiner_key, gateway_key) = if gateway_is_b {
+                (
+                    pair.a.clone(),
+                    pair.b.clone(),
+                    pair.b_addr,
+                    pair.a_keys.public().clone(),
+                    pair.b_keys.public().clone(),
+                )
+            } else {
+                (
+                    pair.b.clone(),
+                    pair.a.clone(),
+                    pair.a_addr,
+                    pair.b_keys.public().clone(),
+                    pair.a_keys.public().clone(),
+                )
+            };
+            assert!(enable_admission(&gateway, pair.time.clone()));
+            let time = pair.time.clone();
+            let key = gateway_key.clone();
+            let (joined, admission) = drive(&pair.time, Duration::from_secs(60), async move {
+                let client = async {
+                    let budget = PunchBudget::default();
+                    let peer = NativePeer {
+                        addr: gateway_addr,
+                        key: &key,
+                        is_gateway: false,
+                    };
+                    let deadline = time.now() + Duration::from_secs(20);
+                    join_native(&joiner, &budget, peer, 0, &time, deadline).await
+                };
+                let server = async {
+                    match gateway.accept_attempt().await {
+                        Some(super::EndpointAttempt::Joiner(joiner)) => {
+                            join_gateway(joiner, &time).await
+                        }
+                        Some(super::EndpointAttempt::Allowed(_)) | None => {
+                            panic!("an admitted joiner")
+                        }
+                    }
+                };
+                tokio::join!(client, server)
+            })
+            .await;
+            let joined = joined.expect("the joiner's native join");
+            drop(joined);
+            assert_eq!(admission, GatewayAdmission::Joined);
+            assert!(
+                pair.sent()
+                    .iter()
+                    .all(|sent| sent.bytes.first() != Some(&PUNCH_FIRST_BYTE)),
+                "a join punches nothing"
+            );
+            record.lock().unwrap().push(joiner_key > gateway_key);
+        });
+    }
+    let joiner_higher = joiner_higher.lock().unwrap();
+    assert_eq!(joiner_higher.len(), 2);
+    assert_ne!(
+        joiner_higher[0], joiner_higher[1],
+        "premise: both key orders"
+    );
+}
+
+/// A native join to a gateway that does not admit joins (admission off, or
+/// a release before it) gets no answer and ends `TimedOut` at the end of
+/// its window, so the joiner's fallback starts then.
+#[test]
+fn a_native_join_to_a_gateway_without_admission_times_out_in_its_window() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NATIVE_WINDOW, NativePeer, NativeSetupError, join_native};
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-native-join-off", net.addr(1), net.addr(2), None).await;
+        let (a, b_addr, key, time) = (
+            pair.a.clone(),
+            pair.b_addr,
+            pair.b_keys.public().clone(),
+            pair.time.clone(),
+        );
+        let (result, elapsed) = drive(&pair.time, Duration::from_secs(60), async move {
+            let budget = PunchBudget::default();
+            let peer = NativePeer {
+                addr: b_addr,
+                key: &key,
+                is_gateway: false,
+            };
+            let start = time.now();
+            let result =
+                join_native(&a, &budget, peer, 0, &time, start + Duration::from_secs(20)).await;
+            (result, time.now() - start)
+        })
+        .await;
+        assert!(
+            matches!(result, Err(NativeSetupError::TimedOut)),
+            "{result:?}"
+        );
+        assert_eq!(elapsed, NATIVE_WINDOW);
+    })
+}
+
+/// A native join checks the gateway's key against the one the index names: a
+/// gateway that proves another key is refused by the joiner's TLS, however
+/// willing it is to admit joins, so the join ends in a handshake failure and
+/// the joiner's UDP fallback runs.
+#[test]
+fn a_native_join_refuses_a_gateway_that_proves_another_key() {
+    use super::native::punch::PunchBudget;
+    use super::native::setup::{NativePeer, NativeSetupError, join_native};
+    use super::upgrade::driver::join_gateway;
+    bounded(|| async move {
+        let _seed = GlobalRng::seed_guard(SEED);
+        let net = crate::transport::test_net::subnet();
+        let pair = pair("quic-native-join-key", net.addr(1), net.addr(2), None).await;
+        assert!(enable_admission(&pair.b, pair.time.clone()));
+        let (a, b, b_addr, time) = (
+            pair.a.clone(),
+            pair.b.clone(),
+            pair.b_addr,
+            pair.time.clone(),
+        );
+        // The index names a key that is not the gateway's.
+        let named = TransportKeypair::new().public().clone();
+        assert_ne!(&named, pair.b_keys.public(), "premise: another key");
+        let result = drive(&pair.time, Duration::from_secs(60), async move {
+            let client = async {
+                let budget = PunchBudget::default();
+                let peer = NativePeer {
+                    addr: b_addr,
+                    key: &named,
+                    is_gateway: false,
+                };
+                let deadline = time.now() + Duration::from_secs(20);
+                join_native(&a, &budget, peer, 0, &time, deadline).await
+            };
+            // The gateway side admits the joiner and then fails or waits;
+            // only the joiner's end is under test.
+            let server = async {
+                if let Some(super::EndpointAttempt::Joiner(joiner)) = b.accept_attempt().await {
+                    let _ = join_gateway(joiner, &time).await;
+                }
+            };
+            let (result, ()) = tokio::join!(client, server);
+            result
+        })
+        .await;
+        assert!(
+            !matches!(result, Ok(_) | Err(NativeSetupError::TooLate)),
+            "a join to a gateway proving another key must not connect: {result:?}"
+        );
+    })
 }

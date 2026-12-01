@@ -60,15 +60,51 @@ pub(crate) mod close_code {
     /// session. A node that does not know this code reads it as
     /// `QuicErrorKind::ConnectionLost`, which also falls back.
     pub(crate) const CONTROL_REFUSED: u32 = 0x05;
+    /// This node's UDP session to the peer ended (the connection was pruned,
+    /// or the peer restarted), so the path goes with it; fall back to the UDP
+    /// session if one is still up. Sent only by the upgrade machine on a
+    /// session end, so the peer can count it apart from a QUIC failure
+    /// (`quic_fallback_session_ended_rx`). A node that does not know this code
+    /// reads it as `QuicErrorKind::ConnectionLost`, which falls back and
+    /// counts as `quic_fallback_reset`.
+    pub(crate) const SESSION_ENDED: u32 = 0x06;
+    /// This node's data bit for the pair came on while a path with no data was
+    /// up; it closed the path so the next attempt carries the bit. No fault, and
+    /// not a fallback (`upgrade::machine::UpgradeMachine::recheck_data`).
+    pub(crate) const RECYCLE_FOR_DATA: u32 = 0x07;
+    /// The peer held more of this node's QUIC buffer budget than this node
+    /// allows it (its gaps past the cap a second time, `path::inbound`), so
+    /// the path is closed; fall back to the UDP session, and negotiate again
+    /// after the normal backoff (`quic_fallback_over_budget_rx`). A node that does not know
+    /// this code reads it as `QuicErrorKind::ConnectionLost`, which also
+    /// falls back and counts as `quic_fallback_reset`.
+    pub(crate) const OVER_BUDGET: u32 = 0x08;
+    /// The peer's `Hello` on a native connection carried a version this node
+    /// cannot talk to (`is_compatible`). The reason must be this node's 8-byte
+    /// version, so the peer can tell whether it is the one that must update:
+    /// send it with `QuicCloser::close_with_reason`, never `close`, whose
+    /// reason is the code's fixed text.
+    /// Sent only on native connections, which only peers at or above the
+    /// native floor set up; a node that does not know it reads it as
+    /// `QuicErrorKind::ConnectionLost`.
+    pub(crate) const VERSION_INCOMPATIBLE: u32 = 0x09;
+    /// The peer's `Hello` on a native connection was malformed or larger
+    /// than `HELLO_MAX`. Sent only on native connections.
+    pub(crate) const HELLO_REFUSED: u32 = 0x0A;
     /// Every close code, for the range and duplicate checks. A source-scrape
     /// test checks that each `const` in this module is listed.
-    pub(crate) const ALL: [u32; 6] = [
+    pub(crate) const ALL: [u32; 11] = [
         NODE_DROPPED_PEER,
         DOWNGRADE,
         IDENTITY_MISMATCH,
         SEND_ABORT_LIMIT,
         PEER_NOT_ACKNOWLEDGING,
         CONTROL_REFUSED,
+        SESSION_ENDED,
+        RECYCLE_FOR_DATA,
+        OVER_BUDGET,
+        VERSION_INCOMPATIBLE,
+        HELLO_REFUSED,
     ];
 }
 
@@ -83,7 +119,7 @@ const _: () = {
     let reset = reset_code::ALL;
     // No code is used twice, within or across the namespaces.
     let all_len = close.len() + stop.len() + reset.len();
-    let mut all = [0u32; 6 + 9 + 2];
+    let mut all = [0u32; 11 + 9 + 2];
     assert!(all.len() == all_len, "update the combined length");
     let mut n = 0;
     let mut i = 0;
@@ -146,6 +182,11 @@ impl QuicCloseCode {
             Self::SendAbortLimit => close_code::SEND_ABORT_LIMIT,
             Self::PeerNotAcknowledging => close_code::PEER_NOT_ACKNOWLEDGING,
             Self::ControlRefused => close_code::CONTROL_REFUSED,
+            Self::SessionEnded => close_code::SESSION_ENDED,
+            Self::RecycleForData => close_code::RECYCLE_FOR_DATA,
+            Self::OverBudget => close_code::OVER_BUDGET,
+            Self::VersionIncompatible => close_code::VERSION_INCOMPATIBLE,
+            Self::HelloRefused => close_code::HELLO_REFUSED,
         }
     }
 
@@ -165,6 +206,11 @@ impl QuicCloseCode {
             Self::SendAbortLimit => b"send abort limit",
             Self::PeerNotAcknowledging => b"peer not acknowledging",
             Self::ControlRefused => b"control frame refused",
+            Self::SessionEnded => b"udp session ended",
+            Self::RecycleForData => b"recycled to carry data",
+            Self::OverBudget => b"over budget",
+            Self::VersionIncompatible => b"version incompatible",
+            Self::HelloRefused => b"hello refused",
         }
     }
 }
@@ -184,8 +230,8 @@ const CONNECTION_REFUSED: u64 = 0x2;
 /// alert is a refused handshake, `NO_ERROR` an ordinary close,
 /// `CONNECTION_REFUSED` a refusal by the peer's stack, anything else a
 /// protocol error. That includes a LOCAL `INTERNAL_ERROR`: quinn raises it
-/// for an endpoint whose driver was dropped (quinn 0.11.12 connection.rs
-/// line 1112), but quinn-proto 0.11.19 also raises it on a healthy
+/// for an endpoint whose driver was dropped (freenet-quinn 0.11.13 connection.rs
+/// line 1201), but quinn-proto (0.11.19 and the fork) also raises it on a healthy
 /// endpoint for a peer that leaves too many gaps in a stream or crypto
 /// buffer (connection/streams/recv.rs line 83, connection/mod.rs line
 /// 2134). Only the endpoint's availability tells the two apart, so the
@@ -236,6 +282,11 @@ pub(in crate::transport) fn attribute(
                 | QuicRefusal::Version
                 | QuicRefusal::ConnectionRefused
                 | QuicRefusal::Downgrade
+                | QuicRefusal::SessionEnded
+                | QuicRefusal::RecycleForData
+                | QuicRefusal::OverBudget
+                | QuicRefusal::VersionIncompatible
+                | QuicRefusal::HelloRefused
                 | QuicRefusal::AllowSetFull
                 | QuicRefusal::KeyConflict
                 | QuicRefusal::UnusableKey
@@ -308,6 +359,21 @@ impl From<quinn::ConnectionError> for QuicErrorKind {
                     },
                     Some(QuicCloseCode::IdentityMismatch) => Self::Refused {
                         reason: QuicRefusal::IdentityMismatch,
+                    },
+                    Some(QuicCloseCode::SessionEnded) => Self::Refused {
+                        reason: QuicRefusal::SessionEnded,
+                    },
+                    Some(QuicCloseCode::RecycleForData) => Self::Refused {
+                        reason: QuicRefusal::RecycleForData,
+                    },
+                    Some(QuicCloseCode::OverBudget) => Self::Refused {
+                        reason: QuicRefusal::OverBudget,
+                    },
+                    Some(QuicCloseCode::VersionIncompatible) => Self::Refused {
+                        reason: QuicRefusal::VersionIncompatible,
+                    },
+                    Some(QuicCloseCode::HelloRefused) => Self::Refused {
+                        reason: QuicRefusal::HelloRefused,
                     },
                     // A code a newer peer added still ends the connection.
                     Some(QuicCloseCode::NodeDroppedPeer) | None => Self::ConnectionLost,

@@ -617,7 +617,10 @@ impl OutboundClass {
                     // a new InterestMessage variant must force a deliberate
                     // choice rather than defaulting into whichever arm it
                     // happens to resemble.
-                    InterestMessage::Interests { .. } | InterestMessage::ChangeInterests { .. } => {
+                    InterestMessage::Interests { .. }
+                    | InterestMessage::ChangeInterests { .. }
+                    | InterestMessage::InterestsDigest { .. }
+                    | InterestMessage::InterestsRequest => {
                         Self::plain(OutboundKind::InterestSyncInterests)
                     }
                     InterestMessage::Summaries { entries, emitter } => Self {
@@ -1520,7 +1523,7 @@ fn emit_outbound_mix_rollup(mix: &OutboundMix, local_peer_id: &str, window_secs:
 /// Observation only — nothing reads these counters to make a decision.
 pub(crate) fn spawn_outbound_mix_aggregator(
     mix: std::sync::Arc<OutboundMix>,
-    local_peer_id: String,
+    local_peer_id: crate::tracing::telemetry::TelemetryPeerId,
     monitor: &BackgroundTaskMonitor,
 ) {
     let handle = tokio::spawn(async move {
@@ -1533,7 +1536,7 @@ pub(crate) fn spawn_outbound_mix_aggregator(
             let now = tokio::time::Instant::now();
             let elapsed = now.saturating_duration_since(last_rollup);
             last_rollup = now;
-            emit_outbound_mix_rollup(&mix, &local_peer_id, rollup_window_secs(elapsed));
+            emit_outbound_mix_rollup(&mix, &local_peer_id.get(), rollup_window_secs(elapsed));
         }
     });
     monitor.register("outbound_message_mix_aggregator", handle);
@@ -1682,7 +1685,7 @@ mod tests {
     fn interest_sync_legs_classify_into_separate_arms() {
         let wrap = |m: InterestMessage| NetMessage::V1(NetMessageV1::InterestSync { message: m });
 
-        let cases: [(InterestMessage, OutboundKind); 5] = [
+        let cases: [(InterestMessage, OutboundKind); 7] = [
             (
                 InterestMessage::Interests { hashes: vec![1, 2] },
                 OutboundKind::InterestSyncInterests,
@@ -1692,6 +1695,17 @@ mod tests {
                     added: vec![1],
                     removed: vec![],
                 },
+                OutboundKind::InterestSyncInterests,
+            ),
+            (
+                InterestMessage::InterestsDigest {
+                    digest: 0xdead_beef,
+                    count: 2,
+                },
+                OutboundKind::InterestSyncInterests,
+            ),
+            (
+                InterestMessage::InterestsRequest,
                 OutboundKind::InterestSyncInterests,
             ),
             (

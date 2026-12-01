@@ -84,7 +84,9 @@ impl SymmetricMessage {
                 packet_id: u32::MAX,
                 confirm_receipt: vec![],
                 payload: SymmetricMessagePayload::StreamFragment {
-                    stream_id: StreamId::next_transport_internal(),
+                    // A fixed id: drawing one would shift the ids of
+                    // whichever simulation first touches this.
+                    stream_id: StreamId(0),
                     total_length_bytes: u64::MAX,
                     fragment_number: u32::MAX,
                     payload: Bytes::new(),
@@ -143,6 +145,25 @@ impl SymmetricMessage {
             (&packet[..size as usize]).into()
         });
         let packet = PacketData::from_buf_plain(bytes);
+        Ok(packet.encrypt_symmetric(outbound_sym_key))
+    }
+
+    /// The version-mismatch ack in its shortest form, naming `version`, for the
+    /// stateless legacy responder. Released nodes read only the text after
+    /// "expected version", so the longer prose of [`Self::ack_error`] is
+    /// dropped to keep the packet small.
+    pub(crate) fn ack_error_for_version(
+        outbound_sym_key: &Aes128Gcm,
+        version: &str,
+    ) -> Result<PacketData<SymmetricAES>, bincode::Error> {
+        let message = Self {
+            packet_id: Self::FIRST_PACKET_ID,
+            confirm_receipt: Vec::new(),
+            payload: SymmetricMessagePayload::AckConnection {
+                result: Err(Cow::Owned(format!("expected version {version}"))),
+            },
+        };
+        let packet = PacketData::from_buf_plain(bincode::serialize(&message)?);
         Ok(packet.encrypt_symmetric(outbound_sym_key))
     }
 

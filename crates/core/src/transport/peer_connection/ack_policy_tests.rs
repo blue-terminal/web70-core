@@ -4,12 +4,11 @@
 //! All tests run on a paused tokio clock with `RealTime`, so the keepalive
 //! task is live (as in production) and timing is deterministic.
 
-use std::net::Ipv4Addr;
-
 use aes_gcm::KeyInit;
 use bytes::Bytes;
 
 mod quic_data;
+mod quic_send;
 
 use super::*;
 use crate::transport::crypto::TransportKeypair;
@@ -144,8 +143,12 @@ fn end_with_wire_capacity(
     }
 }
 
+/// One address per port, on one subnet for the whole module: the ends here
+/// are fed by hand, on no simulated network.
 fn addr(port: u16) -> SocketAddr {
-    SocketAddr::new(Ipv4Addr::new(10, 77, 0, 1).into(), port)
+    static NET: std::sync::LazyLock<crate::transport::test_net::Subnet> =
+        std::sync::LazyLock::new(crate::transport::test_net::subnet);
+    NET.addr_port(1, port)
 }
 
 /// A single connection end facing a remote of the given version.
@@ -2709,6 +2712,95 @@ async fn a_legacy_stream_completed_by_its_task_is_remembered() {
     assert!(holds_no_state(&e, id), "not started again");
 }
 
+/// Allocates stream ids on this thread as thread `idx` would, and resets the
+/// counter to this thread's own block when dropped, also when the test
+/// panics (the thread stays in block mode; libtest threads end with the test).
+struct ResetStreamCounter;
+
+impl ResetStreamCounter {
+    fn as_thread(idx: u64) -> Self {
+        StreamId::reset_counter_as_thread(idx);
+        Self
+    }
+}
+
+impl Drop for ResetStreamCounter {
+    fn drop(&mut self) {
+        StreamId::reset_counter();
+    }
+}
+
+/// #6143, the sender's side: an oversized message sent on UDP from a thread
+/// whose index is past 21,475 goes out as fragments of a transport-internal
+/// stream, without the caller-named bit. Before the fix every such fragment
+/// carried the bit, so the receiver parked the message as an operations
+/// stream nobody claims.
+#[tokio::test(start_paused = true)]
+async fn an_oversized_send_from_a_long_running_thread_is_not_caller_named() {
+    let mut e = single(CAPABLE);
+    let sent = {
+        let _reset = ResetStreamCounter::as_thread(24_160);
+        e.conn.send_serialized(vec![7u8; 4000]).await
+    };
+    sent.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
+        for message in e.drain_sent() {
+            if let SymmetricMessagePayload::StreamFragment { stream_id, .. } = message.payload {
+                ids.push(stream_id);
+            }
+        }
+        if !ids.is_empty() {
+            break;
+        }
+    }
+    assert!(!ids.is_empty(), "the message went out as a stream");
+    assert!(ids.iter().all(|id| !id.is_caller_named()), "{ids:?}");
+    // The id came from the counter set above, not one allocated elsewhere:
+    // thread 24,160's block starts at 24,160 x 100,000 mod 2^31.
+    let start = 268_516_352u32;
+    assert!(
+        ids.iter().all(|id| (start..start + 16).contains(&id.0)),
+        "{ids:?}"
+    );
+}
+
+/// #6143: an oversized message sent from a thread whose index is past
+/// 21,475, which every node reaches after a few days of uptime, is still
+/// reassembled and delivered. Before the fix its transport-internal id carried
+/// the caller-named bit, so the receiver parked it as an operations stream
+/// nobody claims and the message was lost without a trace.
+#[tokio::test(start_paused = true)]
+async fn a_legacy_stream_from_a_long_running_sender_thread_is_delivered() {
+    let mut e = single(CAPABLE);
+    let id = {
+        let _reset = ResetStreamCounter::as_thread(24_160);
+        StreamId::next_transport_internal()
+    };
+    let f = super::MAX_DATA_SIZE;
+    let data: Vec<u8> = (0..(2 * f)).map(|i| i as u8).collect();
+    let total = data.len() as u64;
+    for (i, chunk) in data.chunks(f).enumerate() {
+        feed(
+            &mut e,
+            fragment_with(
+                id,
+                total,
+                i as u32 + 1,
+                bytes::Bytes::copy_from_slice(chunk),
+            ),
+        )
+        .await;
+    }
+    assert_eq!(
+        e.pump(Duration::from_millis(10)).await.as_deref(),
+        Some(&data[..]),
+        "stream {id:?} was not delivered as a message"
+    );
+}
+
 /// An evicted legacy stream delivers nothing even when the fragments that
 /// would complete it are already queued for its reassembly task.
 #[tokio::test(start_paused = true)]
@@ -3469,11 +3561,9 @@ async fn rising_offers_with_quic_off_keep_one_tracked_decline() {
 /// gate lets one through per interval. An unpromoted session answers each one.
 #[tokio::test(start_paused = true)]
 async fn rising_offers_with_a_session_keep_one_tracked_decline() {
-    let hub = crate::transport::quic::upgrade::driver::tests::Harness::server(
-        "ack-policy-rising-offers",
-        20,
-    )
-    .await;
+    let hub =
+        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-rising-offers")
+            .await;
     let mut e = single(CAPABLE);
     e.conn = e.conn.with_upgrade_site(&hub.site());
     e.take_offers(1, 200).await;
@@ -3552,11 +3642,9 @@ async fn a_failed_decline_send_leaves_nothing_in_flight() {
 /// hands the driver the events a path's pump sends, not a frame off a real path.
 #[tokio::test(start_paused = true)]
 async fn quic_inbound_does_not_move_the_udp_idle_clocks() {
-    let hub = crate::transport::quic::upgrade::driver::tests::Harness::server(
-        "ack-policy-idle-clocks",
-        21,
-    )
-    .await;
+    let hub =
+        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-idle-clocks")
+            .await;
     let mut e = single(CAPABLE);
     e.conn = e.conn.with_upgrade_site(&hub.site());
     e.deliver(1, short(b"first"), vec![]).await;
@@ -3593,8 +3681,7 @@ async fn quic_inbound_does_not_move_the_udp_idle_clocks() {
 async fn a_quic_receipt_moves_the_stamp_and_no_udp_clock() {
     use std::sync::atomic::Ordering;
     let hub =
-        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-stamp", 23)
-            .await;
+        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-stamp").await;
     let mut e = single(CAPABLE);
     e.conn = e.conn.with_upgrade_site(&hub.site());
     let time = e.conn.remote_conn.time_source.clone();
@@ -3627,7 +3714,7 @@ async fn a_quic_receipt_moves_the_stamp_and_no_udp_clock() {
 #[tokio::test(start_paused = true)]
 async fn set_peer_identity_promotes_the_session_on_set_and_same_only() {
     let hub =
-        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-identity", 22)
+        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-identity")
             .await;
     let key = hub.peer.clone();
     let other = TransportKeypair::new().public().clone();
@@ -3657,4 +3744,155 @@ async fn set_peer_identity_promotes_the_session_on_set_and_same_only() {
     e.conn.set_peer_identity(other);
     assert_eq!(promoted(&e), None, "Refused");
     assert_eq!(e.conn.peer_identity(), Some(&key));
+}
+
+/// A connection opens its upgrade session with a pacer when it has a bandwidth
+/// limit, and without one when it has none: `open_session` builds the pacer
+/// from the connection's limit.
+#[tokio::test(start_paused = true)]
+async fn a_session_paces_its_data_only_under_a_limit() {
+    for (case, limit) in [("none", None), ("limited", Some(100_000))] {
+        let hub = crate::transport::quic::upgrade::driver::tests::Harness::server(&format!(
+            "ack-policy-paced-{case}"
+        ))
+        .await;
+        let mut e = single(CAPABLE);
+        e.conn.remote_conn.bandwidth_limit = limit;
+        e.conn = e.conn.with_upgrade_site(&hub.site());
+        assert_eq!(
+            e.conn.quic_path.as_ref().expect("a session").paces_data(),
+            limit.is_some(),
+            "{case}"
+        );
+    }
+}
+
+/// The pacer a session builds runs on the path's clock, the one its paths'
+/// send deadlines run on, not the connection's: a 200 kB reservation at a
+/// 100 kB/s limit waits about 1.9 s (the burst is 10 kB), and that wait shrinks
+/// as the path's virtual clock advances, while the connection's clock (real
+/// time here) barely moves.
+#[tokio::test(start_paused = true)]
+async fn a_sessions_pacer_runs_on_the_path_clock() {
+    let hub =
+        crate::transport::quic::upgrade::driver::tests::Harness::server("ack-policy-pacer-clock")
+            .await;
+    let mut e = single(CAPABLE);
+    e.conn.remote_conn.bandwidth_limit = Some(100_000);
+    e.conn = e.conn.with_upgrade_site(&hub.site());
+    let pacer = e
+        .conn
+        .quic_path
+        .as_ref()
+        .expect("a session")
+        .pacer()
+        .expect("a limit paces");
+    let first = pacer
+        .reserve_within(200_000, Duration::MAX)
+        .expect("no limit to refuse at");
+    assert!(
+        first >= Duration::from_millis(1_850) && first <= Duration::from_millis(1_950),
+        "{first:?}"
+    );
+    hub.time().advance(Duration::from_secs(1));
+    let after = pacer
+        .reserve_within(0, Duration::MAX)
+        .expect("no limit to refuse at");
+    assert!(
+        after >= Duration::from_millis(850) && after <= Duration::from_millis(950),
+        "a second of the path's clock paid a second of the debt: {after:?}"
+    );
+}
+
+/// Bytes charged to the outbound budget are returned when the stream they
+/// were handed to ends, however it ends: through the trait the event loop
+/// dispatches on, on a real connection, after delivery, after the receiving
+/// side of the wire is gone mid-stream, and after the connection itself is
+/// dropped. While a stream is still running its charge is held.
+#[tokio::test(start_paused = true)]
+async fn charged_stream_bytes_are_returned_when_the_stream_ends() {
+    use crate::node::outbound_budget::{OutboundPayloadBudget, SharedPayloadKey};
+    use crate::transport::{PeerConnectionApi, StreamSendOutcome};
+    use tokio::sync::oneshot;
+
+    let budget = OutboundPayloadBudget::with_caps(1 << 30, 1 << 29);
+    let to = addr(2);
+    let charge = |n: u8, len: usize| {
+        budget
+            .try_reserve_shared(to, SharedPayloadKey::for_test(n), len as u64, || {
+                Ok::<_, std::convert::Infallible>(vec![n; len])
+            })
+            .expect("charged")
+    };
+    async fn settle(budget: &OutboundPayloadBudget) {
+        for _ in 0..2000 {
+            if budget.node_total() == 0 {
+                return;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // Completed.
+    let mut e = single(CAPABLE);
+    let (done, rx) = oneshot::channel();
+    PeerConnectionApi::send_stream_data(
+        &mut e.conn,
+        StreamId::next(),
+        charge(1, 200_000),
+        None,
+        Some(done),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(budget.node_total(), 200_000);
+    settle(&budget).await;
+    assert_eq!(rx.await.unwrap(), StreamSendOutcome::Delivered);
+    assert_eq!(budget.node_total(), 0, "returned after delivery");
+    assert_eq!(budget.charged_to(to), 0);
+
+    // The receiving side of the wire closes mid-stream. The charge is still
+    // held while the stream is running.
+    let mut e = single(CAPABLE);
+    PeerConnectionApi::send_stream_data(
+        &mut e.conn,
+        StreamId::next(),
+        charge(2, 2_000_000),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(budget.node_total(), 2_000_000, "held while streaming");
+    drop(e.wire);
+    settle(&budget).await;
+    assert_eq!(budget.node_total(), 0, "returned after the wire closed");
+    assert_eq!(budget.charged_to(to), 0);
+
+    // The connection is dropped mid-stream.
+    let mut e = single(CAPABLE);
+    PeerConnectionApi::send_stream_data(
+        &mut e.conn,
+        StreamId::next(),
+        charge(3, 2_000_000),
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(budget.node_total(), 2_000_000);
+    drop(e);
+    settle(&budget).await;
+    assert_eq!(
+        budget.node_total(),
+        0,
+        "returned after the connection dropped"
+    );
+    assert_eq!(budget.charged_to(to), 0);
 }

@@ -269,6 +269,26 @@ pub enum SimOperation {
     /// anti-entropy. Handled specially by `run_controlled_simulation` (it is not
     /// a client request).
     RecoverNode,
+    /// Have the scheduled node send `InterestMessage::SummaryRequest` for
+    /// `key` to `to`, through `NodeEvent::SendInterestMessage`, in-order with
+    /// the surrounding events. The peer answers with a full-bytes `Summaries`,
+    /// which the sender runs through its usual staleness check and heal.
+    /// Handled specially by `run_controlled_simulation` (it is not a client
+    /// request).
+    SendSummaryRequest {
+        /// The contract whose summary is requested.
+        key: ContractKey,
+        /// The peer asked for its summary.
+        to: NodeLabel,
+    },
+    /// Stop the inline-leg fault seam dropping legs for `key`
+    /// (`dev_tool::inline_leg_fault_injection::lift`), in-order with the
+    /// surrounding events. The `node` on the [`ScheduledOperation`] is only a
+    /// sequencing placeholder. Handled specially by `run_controlled_simulation`.
+    LiftInlineLegFault {
+        /// The contract whose rules are removed.
+        key: ContractKey,
+    },
 }
 
 impl SimOperation {
@@ -400,6 +420,12 @@ impl SimOperation {
                      by run_controlled_simulation during event dispatch"
                 )
             }
+            SimOperation::SendSummaryRequest { .. } | SimOperation::LiftInlineLegFault { .. } => {
+                panic!(
+                    "SendSummaryRequest/LiftInlineLegFault are not client requests — they \
+                     must be handled by run_controlled_simulation during event dispatch"
+                )
+            }
             SimOperation::CrashNode => {
                 panic!(
                     "CrashNode is not a client request — it must be handled \
@@ -430,6 +456,34 @@ impl ScheduledOperation {
     /// Create a new scheduled operation.
     pub fn new(node: NodeLabel, operation: SimOperation) -> Self {
         Self { node, operation }
+    }
+}
+
+/// Steps turmoil to the end of the run, as `turmoil::Sim::run` does, and moves
+/// the network's `VirtualTime` to turmoil's elapsed time after every step, the way
+/// the direct runner's time driver follows tokio's clock.
+///
+/// Two differences from `Sim::run`: it steps once even with no client registered
+/// (`run` returns at once then, and `step` reports the run finished after one
+/// tick), and VirtualTime trails each host's tokio clock by up to one tick, since
+/// it moves after the step (1 ms at turmoil's default tick; deterministic).
+///
+/// The node tasks run on turmoil's clock, but some parts of a node read the
+/// network's `VirtualTime` instead: each QUIC endpoint and path (quinn's timers,
+/// the path's send deadlines and ack watch, `get_socket_virtual_time`), and the
+/// fault injector's time-based rules. Without this the clock stayed at zero for
+/// the whole run, so none of those timers ever fired and a rule starting after
+/// zero never applied.
+pub(crate) fn run_turmoil_on_virtual_time(
+    sim: &mut turmoil::Sim<'_>,
+    time: &VirtualTime,
+) -> turmoil::Result {
+    loop {
+        let finished = sim.step()?;
+        time.advance_to(u64::try_from(sim.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        if finished {
+            return Ok(());
+        }
     }
 }
 
@@ -477,7 +531,7 @@ fn fault_injection_delivery_decision(
                 }
             }
         }
-        if !inj.config.quic_datagram_drops.is_empty() {
+        if !inj.config.quic_datagram_drops.is_empty() || !inj.quic_datagram_cuts.is_empty() {
             use crate::simulation::TimeSource;
             // `drop_quic_datagrams_between` and `with_fault_injection` give
             // an injector with rules a VirtualTime. One replaced by hand
@@ -495,11 +549,30 @@ fn fault_injection_delivery_decision(
                     );
                 }
             }
-            if let Some(now) = now
-                && inj.config.drops_quic_datagram(&from, &to, datagram, now)
-            {
-                inj.stats.messages_dropped_quic_datagram += 1;
-                return PacketDeliveryDecision::Drop;
+            if let Some(now) = now {
+                // Every cut sees the datagram, so each one's count stays true.
+                let cut = inj
+                    .quic_datagram_cuts
+                    .iter_mut()
+                    .fold(false, |dropped, (cut, seen)| {
+                        cut.drops(seen, &from, &to, datagram, now) | dropped
+                    });
+                if cut || inj.config.drops_quic_datagram(&from, &to, datagram, now) {
+                    inj.stats.messages_dropped_quic_datagram += 1;
+                    return PacketDeliveryDecision::Drop;
+                }
+            }
+        }
+        if let Some(delay) = inj.quic_datagram_delay {
+            use crate::transport::demux::classify;
+            use crate::transport::metrics::DemuxClass;
+            if classify(datagram) == DemuxClass::Quic {
+                return PacketDeliveryDecision::DelayedDelivery(delay);
+            }
+        }
+        if let Some(delay) = inj.udp_intro_delay {
+            if crate::transport::demux::is_legacy_intro(datagram) {
+                return PacketDeliveryDecision::DelayedDelivery(delay);
             }
         }
     }
@@ -563,6 +636,23 @@ pub struct ControlledSimulationResult {
         (std::net::SocketAddr, std::net::SocketAddr),
         crate::ring::topology_registry::ZombieSweepObservation,
     >,
+    /// How the join-convergence barrier ended, when the test asked for one
+    /// (`wait_for_join_convergence_before_ops`); `None` otherwise. Lets a test
+    /// fail when its operations started against a partly-formed network
+    /// instead of only logging it.
+    pub join_convergence: Option<JoinConvergence>,
+}
+
+/// How a controlled simulation's join-convergence barrier ended.
+#[derive(Debug, Clone, Copy)]
+pub struct JoinConvergence {
+    /// Whether the target fraction of peers had joined before the cap.
+    pub reached: bool,
+    /// Virtual time the barrier waited (after the client's initial 3 s).
+    pub waited: Duration,
+    /// Peers joined when the barrier ended, and the target.
+    pub joined: usize,
+    pub target: usize,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -902,12 +992,23 @@ impl NodeLabel {
 
     /// Returns true if this is a gateway label.
     pub fn is_gateway(&self) -> bool {
-        self.0.contains("-gateway-")
+        self.role() == Some("gateway")
     }
 
     /// Returns true if this is a regular node label.
     pub fn is_node(&self) -> bool {
-        self.0.contains("-node-")
+        self.role() == Some("node")
+    }
+
+    /// The role segment of `{network_name}-{gateway|node}-{id}` (or of
+    /// `{gateway|node}-{id}`): the one before the numeric id. Read from the
+    /// end, so a network name that itself contains "-gateway-" or "-node-"
+    /// does not change any label's role.
+    fn role(&self) -> Option<&str> {
+        let mut parts = self.0.rsplitn(3, '-');
+        let id = parts.next()?;
+        id.parse::<usize>().ok()?;
+        parts.next()
     }
 
     pub fn number(&self) -> usize {
@@ -1468,6 +1569,29 @@ pub fn loopback_ports_for_locations(targets: &[f64]) -> Vec<u16> {
     out
 }
 
+/// NATs for a simulated network ([`SimNetwork::new_with_nat`]): the
+/// filtering class of each regular node, cycled, and how long a binding
+/// lasts after its last refresh.
+#[derive(Debug, Clone)]
+pub struct SimNat {
+    /// The filtering class of each regular node, in regular-node order,
+    /// cycled when there are fewer classes than nodes.
+    pub classes: Vec<crate::transport::nat_model::NatFiltering>,
+    /// How long a binding lasts after its last refresh.
+    pub lifetime: Duration,
+}
+
+impl SimNat {
+    /// Every regular node behind a NAT of `filtering`, with the default
+    /// binding lifetime.
+    pub fn all(filtering: crate::transport::nat_model::NatFiltering) -> Self {
+        Self {
+            classes: vec![filtering],
+            lifetime: crate::transport::nat_model::DEFAULT_BINDING_LIFETIME,
+        }
+    }
+}
+
 /// A simulated in-memory network topology.
 pub struct SimNetwork {
     name: String,
@@ -1629,6 +1753,12 @@ pub struct SimNetwork {
     /// subject and this suppression. Tests that want it call
     /// [`enable_broadcast_target_list`](Self::enable_broadcast_target_list).
     broadcast_target_list_floor_override: Option<(u8, u8, u16)>,
+    /// Override for [`NodeConfig::plumtree_floor_override`]. Defaults to `None`
+    /// (production `PLUMTREE_MIN_VERSION`) so simulations exercise Plumtree live
+    /// once the crate reaches `PLUMTREE_MIN_VERSION`. Isolated fan-out A/B tests
+    /// (such as `#5147`) call [`disable_plumtree`](Self::disable_plumtree) so
+    /// Plumtree pruning does not confound their flat-fanout control arm.
+    plumtree_floor_override: Option<(u8, u8, u16)>,
     /// Optional controllable hosting clock injected into every node's
     /// `HostingManager` (via `NodeConfig::hosting_time_source_override`). When
     /// set, hosting-cache TTL and subscription-lease eviction advance ONLY when
@@ -1642,6 +1772,12 @@ pub struct SimNetwork {
     /// the capability-derived default, so a test can force cache pressure with a
     /// tiny budget and observe demand-driven eviction (#4642 piece A).
     hosting_budget_override: Option<u64>,
+    /// Transient connection budget (`--transient-budget`) for every node this
+    /// network builds, when set ([`SimNetwork::with_transient_budget`]).
+    transient_budget_override: Option<usize>,
+    /// Base interval of every node's connect-failure backoff, when set
+    /// ([`SimNetwork::with_connect_backoff_base`]).
+    connect_backoff_base_override: Option<Duration>,
     /// Per-node capture slots for the live `Arc<Ring>`, populated by
     /// `run_controlled_simulation` so governance sim tests can read each
     /// node's `contract_ban_list` after the simulation completes. Keyed by
@@ -1668,10 +1804,22 @@ pub struct SimNetwork {
     /// here so replacing the fault injector (`with_fault_injection`,
     /// `clear_fault_injection`) carries them over.
     quic_datagram_drops: Vec<crate::simulation::QuicDatagramDrop>,
+    /// QUIC datagram cuts added by `drop_quic_datagrams_between_after`. Their
+    /// byte counts live in the fault injector; a replaced injector takes them
+    /// over ([`Self::carry_quic_datagram_cuts`]).
+    quic_datagram_cuts: Vec<crate::simulation::QuicDatagramCut>,
+    /// See [`Self::delay_quic_datagrams`].
+    quic_datagram_delay: Option<Duration>,
+    /// See [`Self::delay_udp_intros`].
+    udp_intro_delay: Option<Duration>,
     /// When `probe_quic_endpoints_at` asked for it: the virtual time at which
     /// `run_simulation_direct` sends each node a stranger's QUIC datagram,
     /// with the node and stranger addresses.
     quic_endpoint_probe: Option<(Duration, Vec<(SocketAddr, SocketAddr)>)>,
+    /// NATs in front of the regular nodes, set by [`Self::new_with_nat`].
+    /// With them, every node (gateways included) gets an address of its own
+    /// ([`Self::sim_ip`]) rather than `[::1]`.
+    nat: Option<SimNat>,
 }
 
 impl SimNetwork {
@@ -1711,6 +1859,7 @@ impl SimNetwork {
             max_connections,
             min_connections,
             seed,
+            None,
             None,
         )
         .await
@@ -1754,6 +1903,7 @@ impl SimNetwork {
             min_connections,
             seed,
             Some(ports),
+            None,
         )
         .await
     }
@@ -1769,6 +1919,7 @@ impl SimNetwork {
         min_connections: usize,
         seed: u64,
         node_port_override: Option<Vec<u16>>,
+        nat: Option<SimNat>,
     ) -> Self {
         assert!(nodes > 0);
 
@@ -1846,12 +1997,19 @@ impl SimNetwork {
             // Fail-CLOSED by default, like the two behavioural gates above and
             // unlike hash-first (#5147). See the field's rustdoc.
             broadcast_target_list_floor_override: Some(Self::SIM_MIGRATION_DISABLED_FLOOR),
+            plumtree_floor_override: None,
             hosting_clock: None,
             hosting_budget_override: None,
+            transient_budget_override: None,
+            connect_backoff_base_override: None,
             shared_rings: HashMap::new(),
             node_port_override,
             quic_datagram_drops: Vec::new(),
+            quic_datagram_cuts: Vec::new(),
+            quic_datagram_delay: None,
+            udp_intro_delay: None,
             quic_endpoint_probe: None,
+            nat,
         };
         net.config_gateways(
             gateways
@@ -1864,8 +2022,98 @@ impl SimNetwork {
         // Auto-configure fault injection with VirtualTime enabled
         // Users can call with_fault_injection() to customize
         net.init_default_fault_injection();
+        #[cfg(any(test, feature = "testing"))]
+        net.install_nat();
 
         net
+    }
+
+    /// Like [`new`](Self::new), with the regular nodes behind NATs
+    /// ([`SimNat`]): node `i` (in regular-node order) gets
+    /// `nat.classes[i % nat.classes.len()]`. Gateways are public. Every node,
+    /// gateways included, gets an address of its own in a ULA prefix, so
+    /// address-restricted filtering differs from full cone and a node's
+    /// per-destination budgets are per peer.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_with_nat(
+        name: &str,
+        gateways: usize,
+        nodes: usize,
+        ring_max_htl: usize,
+        rnd_if_htl_above: usize,
+        max_connections: usize,
+        min_connections: usize,
+        seed: u64,
+        nat: SimNat,
+    ) -> Self {
+        assert!(!nat.classes.is_empty(), "a NAT network needs a class");
+        Self::new_inner(
+            name,
+            gateways,
+            nodes,
+            ring_max_htl,
+            rnd_if_htl_above,
+            max_connections,
+            min_connections,
+            seed,
+            None,
+            Some(nat),
+        )
+        .await
+    }
+
+    /// The IP of node `node_no` (gateways first): `[::1]`, or with NATs a
+    /// ULA address of its own, `fd00:<network tag>:<node_no + 1>::1`. The
+    /// node number is in the third segment because `Location::from_address`
+    /// reads only the first three, so each node keeps a location of its own.
+    fn sim_ip(&self, node_no: usize) -> Ipv6Addr {
+        if self.nat.is_some() {
+            let tag = self
+                .name
+                .bytes()
+                .fold(0u16, |h, b| h.wrapping_mul(31).wrapping_add(u16::from(b)));
+            let index = u16::try_from(node_no + 1).expect("fewer than 65535 nodes");
+            return Ipv6Addr::new(0xfd00, tag, index, 0, 0, 0, 0, 1);
+        }
+        Ipv6Addr::LOCALHOST
+    }
+
+    /// Puts each regular node behind its NAT ([`Self::new_with_nat`]).
+    #[cfg(any(test, feature = "testing"))]
+    fn install_nat(&self) {
+        let Some(nat) = &self.nat else {
+            return;
+        };
+        let nats: Vec<_> = (0..self.number_of_nodes)
+            .map(|i| {
+                let node_no = self.number_of_gateways + i;
+                (
+                    std::net::IpAddr::V6(self.sim_ip(node_no)),
+                    nat.classes[i % nat.classes.len()],
+                )
+            })
+            .collect();
+        crate::transport::in_memory_socket::set_network_nat(
+            &self.name,
+            self.virtual_time.clone(),
+            nats,
+            nat.lifetime,
+        );
+    }
+
+    /// The NATs' drop counts by filtering class, readable after the run
+    /// (`None` without NATs).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn nat_filtered_handle(
+        &self,
+    ) -> Option<crate::transport::in_memory_socket::NatFilteredCounts> {
+        crate::transport::in_memory_socket::nat_filtered_handle(&self.name)
+    }
+
+    /// Inbound datagrams the NATs dropped, by filtering class.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn nat_filtered(&self) -> HashMap<crate::transport::nat_model::NatFiltering, u64> {
+        crate::transport::in_memory_socket::nat_filtered(&self.name)
     }
 
     /// Initializes the default fault injection with VirtualTime but no faults.
@@ -1878,6 +2126,7 @@ impl SimNetwork {
             fault_seed,
         )
         .with_virtual_time(self.virtual_time.clone());
+        let state = self.carry_quic_datagram_cuts(state);
         set_fault_injector(
             &self.name,
             Some(std::sync::Arc::new(std::sync::Mutex::new(state))),
@@ -2004,8 +2253,11 @@ impl SimNetwork {
     }
 
     /// Sets `transport-quic` to `value`, as `config.toml` would (`"off"`,
-    /// `"shadow"`, `"prefer"`), on every node. Unset (off) by default. Call before the
-    /// simulation starts.
+    /// `"shadow"`, `"prefer"`), on every node. Without this call the harness
+    /// writes `prefer` at a 100% data share (see
+    /// [`Self::with_release_quic_data_share`] to read the release's own share
+    /// instead); `"off"` opts a test back to the legacy UDP transport. Call
+    /// before the simulation starts.
     ///
     /// # Panics
     /// On a value this binary does not know. A node would read it as off
@@ -2036,6 +2288,44 @@ impl SimNetwork {
         self
     }
 
+    /// Sets `total-bandwidth-limit` (bytes per second, node-wide egress cap)
+    /// on the node `label` only. Call before the simulation starts.
+    #[cfg(test)]
+    pub fn with_node_total_bandwidth_limit(
+        &mut self,
+        label: &NodeLabel,
+        bytes_per_sec: usize,
+    ) -> &mut Self {
+        let config = self.node_config_mut(label);
+        Arc::make_mut(&mut config.config)
+            .network_api
+            .total_bandwidth_limit = Some(bytes_per_sec);
+        self
+    }
+
+    /// What the egress cap of the node `label` reads: `None` if the node has
+    /// not bound its socket, `Some(None)` if it has no cap.
+    #[cfg(test)]
+    pub(crate) fn egress_cap_reading(
+        &self,
+        label: &NodeLabel,
+    ) -> Option<Option<crate::transport::in_memory_socket::EgressCapReading>> {
+        let addr = *self.node_addresses.get(label)?;
+        crate::transport::in_memory_socket::egress_cap_reading(&self.name, addr)
+    }
+
+    /// Takes `bytes` from the egress cap of the node `label` as one
+    /// datagram's send would; see `in_memory_socket::egress_cap_take`.
+    #[cfg(test)]
+    pub(crate) fn egress_cap_take(
+        &self,
+        label: &NodeLabel,
+        bytes: usize,
+    ) -> Option<Result<(), Duration>> {
+        let addr = *self.node_addresses.get(label)?;
+        crate::transport::in_memory_socket::egress_cap_take(&self.name, addr, bytes)
+    }
+
     /// Makes the node `label` advertise `version` in its transport
     /// handshakes instead of this binary's version, so its peers treat it as
     /// that (older) release in every version gate, e.g. `(0, 2, 148)` for a
@@ -2064,6 +2354,158 @@ impl SimNetwork {
         );
         self.node_config_mut(label).advertised_version_override = Some(version);
         self
+    }
+
+    /// Lowers the QUIC-native wire floor to `floor` on every node, so the
+    /// native connect variants go to any peer whose negotiated version is at
+    /// least `floor`. Before the release that ships them the production floor
+    /// is above this binary's version, so without this call no simulation can
+    /// put them on the wire; from that release the default already does. Call
+    /// before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_quic_native_floor(&mut self, floor: (u8, u8, u16)) -> &mut Self {
+        for label in self.pending_labels() {
+            self.node_config_mut(&label).quic_native_floor_override = Some(floor);
+        }
+        self
+    }
+
+    /// Turns QUIC-native connects on for every node, at `percent` (the share
+    /// of joins an acceptor decides native), in place of this release's
+    /// `NATIVE_DIAL_READY` and `QUIC_NATIVE_PERCENT`, which are on (100) in
+    /// production. Pair it with [`Self::with_quic_native_floor`], since without the native wire
+    /// variants no decision reaches a joiner, and with
+    /// [`Self::with_transport_quic`], since a node without a QUIC endpoint
+    /// cannot set one up. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_native_connect(&mut self, percent: u8) -> &mut Self {
+        for label in self.pending_labels() {
+            self.node_config_mut(&label).native_connect_override = Some(percent);
+        }
+        self
+    }
+
+    /// Turns on admission of native joins (`transport::quic::admission`) at
+    /// the gateway `label`'s QUIC listener, in place of this release's
+    /// `GATEWAY_NATIVE_ADMISSION`, which is on in production. A joiner reaches it with
+    /// [`Self::with_native_gateway_join`] when the gateway is marked native.
+    /// Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_gateway_native_admission(&mut self, label: &NodeLabel) -> &mut Self {
+        assert!(label.is_gateway(), "only a gateway admits native joins");
+        let addr = *self
+            .node_addresses
+            .get(label)
+            .expect("the gateway must have an address in this network");
+        crate::transport::in_memory_socket::force_gateway_native_admission(&self.name, addr);
+        self
+    }
+
+    /// Turns admission of native joins OFF at the gateway `label`'s QUIC
+    /// listener, standing in for a gateway on a release before admission was
+    /// switched on (it is on in production). A joiner that finds it marked
+    /// native times out and falls back to the UDP join. Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_gateway_native_admission_off(&mut self, label: &NodeLabel) -> &mut Self {
+        assert!(label.is_gateway(), "only a gateway admits native joins");
+        let addr = *self
+            .node_addresses
+            .get(label)
+            .expect("the gateway must have an address in this network");
+        crate::transport::in_memory_socket::force_gateway_native_admission_off(&self.name, addr);
+        self
+    }
+
+    /// Makes the gateway `label` close every native join it completes, right
+    /// after the Hello, as a release before the hand-off to the node did.
+    /// Pair it with [`Self::with_gateway_native_admission`]. Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_gateway_closing_native_joins(&mut self, label: &NodeLabel) -> &mut Self {
+        assert!(label.is_gateway(), "only a gateway admits native joins");
+        let addr = *self
+            .node_addresses
+            .get(label)
+            .expect("the gateway must have an address in this network");
+        crate::transport::in_memory_socket::force_gateway_closing_native_joins(&self.name, addr);
+        self
+    }
+
+    /// Turns native gateway joins (phase B) on for every node, at `percent`
+    /// (the share of joiner-gateway pairs that dial native first), in place of
+    /// `NATIVE_DIAL_READY` and `GATEWAY_NATIVE_JOIN_PERCENT`, which are on (100)
+    /// in production, and marks every gateway each node knows native, as the published index
+    /// does for a gateway that admits native joins. A joiner with a QUIC
+    /// endpoint (see [`Self::with_transport_quic`]) then tries a native join
+    /// first, and falls back to the UDP join when it fails. Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_native_gateway_join(&mut self, percent: u8) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            config.native_gateway_join_override = Some(percent);
+            for gateway in &mut config.gateways {
+                gateway.native = true;
+            }
+        }
+        self
+    }
+
+    /// As [`Self::with_native_connect`], for the node `label` only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_native_connect(&mut self, label: &NodeLabel, percent: u8) -> &mut Self {
+        self.node_config_mut(label).native_connect_override = Some(percent);
+        self
+    }
+
+    /// Makes the node `label` offer QUIC-native as joiner but unable to use a
+    /// `Native` decision when the acceptor's response arrives, standing in
+    /// for a joiner demoted (or whose endpoint went down) between its offer
+    /// and the response. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_native_refuses_decisions(&mut self, label: &NodeLabel) -> &mut Self {
+        self.node_config_mut(label).native_refuses_decisions = true;
+        self
+    }
+
+    /// Makes the node `label` never offer QUIC-native as joiner while it
+    /// still decides as acceptor, standing in for a node that rarely joins
+    /// (a gateway, a peer at its target). Its joiner role then never
+    /// demotes, so its acceptor role's own demotion shows. Call before the
+    /// simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_native_joiner_off(&mut self, label: &NodeLabel) -> &mut Self {
+        self.node_config_mut(label).native_joiner_off = true;
+        self
+    }
+
+    /// Makes the node `label` decode the QUIC-native connect variants as a
+    /// release below their floor does: such a message fails to decode and the
+    /// connection is closed. It also never sends them. Pair it with
+    /// [`Self::with_node_advertised_version`] at a pre-floor version, so the
+    /// node stands in for an older peer; a gating miss then shows as an
+    /// undecodable-message close ([`Self::native_wire_trace`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_node_pre_floor_native_decoder(&mut self, label: &NodeLabel) -> &mut Self {
+        self.node_config_mut(label).native_wire_pre_floor = true;
+        let addr = *self
+            .node_addresses
+            .get(label)
+            .expect("a pre-floor node must have an address in this network");
+        crate::operations::connect::native_wire_trace::mark_pre_floor(&self.name, addr);
+        self
+    }
+
+    /// A record of the QUIC-native connect variants in this network: which
+    /// went on the wire, connections closed on an undecodable message, and
+    /// what acceptors and joiners saw. Call before the nodes start. The
+    /// handle stays readable after the run has consumed the network.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn native_wire_trace(
+        &self,
+    ) -> crate::operations::connect::native_wire_trace::NativeWireTrace {
+        crate::operations::connect::native_wire_trace::trace(&self.name)
     }
 
     /// A record of what every node's QUIC upgrades do in this network, and the
@@ -2099,6 +2541,46 @@ impl SimNetwork {
         self
     }
 
+    /// Sets every gateway's `max_connections` to `max`, leaving the regular
+    /// nodes at the network's value. Production gateways carry many more
+    /// connections than peers; a sparse simulation that gives the gateway the
+    /// peers' cap can saturate, after which a late joiner is refused by every
+    /// node. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_gateway_max_connections(&mut self, max: usize) -> &mut Self {
+        for (builder, _) in &mut self.gateways {
+            builder.config.max_number_of_connections(max);
+        }
+        self
+    }
+
+    /// Clears `quic-data-percent` on every node, so each reads the release's own
+    /// share (the ramp), instead of the simulation default of 100.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_release_quic_data_share(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            Arc::make_mut(&mut config.config)
+                .network_api
+                .quic_data_percent = None;
+        }
+        self
+    }
+
+    /// Clears the native connect and native gateway join shares on every
+    /// node, so each runs this release's own (`QUIC_NATIVE_PERCENT`,
+    /// `GATEWAY_NATIVE_JOIN_PERCENT`) instead of the simulation default of 0%.
+    /// For a test of the shipped defaults. Call before the simulation starts.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_release_native_share(&mut self) -> &mut Self {
+        for label in self.pending_labels() {
+            let config = self.node_config_mut(&label);
+            config.native_connect_override = None;
+            config.native_gateway_join_override = None;
+        }
+        self
+    }
+
     /// Sets `quic-max-paths` to `limit` on every node, as `config.toml` would.
     /// Call before the simulation starts. No effect on a node with QUIC off.
     #[cfg(any(test, feature = "testing"))]
@@ -2123,17 +2605,7 @@ impl SimNetwork {
         b: &NodeLabel,
         from: Duration,
     ) -> &mut Self {
-        let address = |label: &NodeLabel| {
-            *self
-                .node_addresses
-                .get(label)
-                .unwrap_or_else(|| panic!("no node {label}"))
-        };
-        let rule = crate::simulation::QuicDatagramDrop::new(
-            address(a),
-            address(b),
-            u64::try_from(from.as_nanos()).unwrap_or(u64::MAX),
-        );
+        let rule = self.quic_datagram_rule(a, b, from);
         let injector = crate::node::network_bridge::get_fault_injector(&self.name)
             .expect("SimNetwork::new registers a fault injector");
         let has_clock = {
@@ -2152,6 +2624,145 @@ impl SimNetwork {
         );
         if !self.quic_datagram_drops.contains(&rule) {
             self.quic_datagram_drops.push(rule);
+        }
+        self.install_fault_delivery_callback();
+        self
+    }
+
+    /// As [`Self::drop_quic_datagrams_between`], but the rule first lets
+    /// `after_bytes` of the pair's QUIC datagrams through from `from`, so a
+    /// test can cut the pair in the middle of a transfer
+    /// ([`crate::simulation::QuicDatagramCut`]). The count lives in the fault
+    /// injector and survives its replacement.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn drop_quic_datagrams_between_after(
+        &mut self,
+        a: &NodeLabel,
+        b: &NodeLabel,
+        from: Duration,
+        after_bytes: u64,
+    ) -> &mut Self {
+        let cut = crate::simulation::QuicDatagramCut {
+            rule: self.quic_datagram_rule(a, b, from),
+            after_bytes,
+        };
+        let injector = crate::node::network_bridge::get_fault_injector(&self.name)
+            .expect("SimNetwork::new registers a fault injector");
+        let has_clock = {
+            let mut state = injector.lock().unwrap();
+            let has_clock = state.virtual_time.is_some();
+            if has_clock && !self.quic_datagram_cuts.contains(&cut) {
+                state.quic_datagram_cuts.push((cut.clone(), 0));
+            }
+            has_clock
+        };
+        assert!(
+            has_clock,
+            "a QUIC datagram cut needs the fault injector's VirtualTime"
+        );
+        if !self.quic_datagram_cuts.contains(&cut) {
+            self.quic_datagram_cuts.push(cut);
+        }
+        self.install_fault_delivery_callback();
+        self
+    }
+
+    /// The rule for the pair `a`, `b` from `from`.
+    #[cfg(any(test, feature = "testing"))]
+    fn quic_datagram_rule(
+        &self,
+        a: &NodeLabel,
+        b: &NodeLabel,
+        from: Duration,
+    ) -> crate::simulation::QuicDatagramDrop {
+        let address = |label: &NodeLabel| {
+            *self
+                .node_addresses
+                .get(label)
+                .unwrap_or_else(|| panic!("no node {label}"))
+        };
+        crate::simulation::QuicDatagramDrop::new(
+            address(a),
+            address(b),
+            u64::try_from(from.as_nanos()).unwrap_or(u64::MAX),
+        )
+    }
+
+    /// Give `state`, about to replace this network's fault injector, every
+    /// QUIC datagram cut with the count the current injector holds for it (0
+    /// for a cut it does not hold), so a replaced injector does not reopen a cut.
+    fn carry_quic_datagram_cuts(
+        &self,
+        mut state: crate::node::network_bridge::FaultInjectorState,
+    ) -> crate::node::network_bridge::FaultInjectorState {
+        let current = crate::node::network_bridge::get_fault_injector(&self.name)
+            .map(|injector| injector.lock().unwrap().quic_datagram_cuts.clone())
+            .unwrap_or_default();
+        state.quic_datagram_cuts = self
+            .quic_datagram_cuts
+            .iter()
+            .map(|cut| {
+                let seen = current
+                    .iter()
+                    .find(|(held, _)| held == cut)
+                    .map_or(0, |(_, seen)| *seen);
+                (cut.clone(), seen)
+            })
+            .collect();
+        state.quic_datagram_delay = self.quic_datagram_delay;
+        state.udp_intro_delay = self.udp_intro_delay;
+        state
+    }
+
+    /// Delays every legacy UDP intro datagram (the packets that open a UDP
+    /// connection, `PACKET_TYPE_INTRO`) by `delay`, one way, so UDP connects
+    /// take longer while traffic on open connections, CONNECT messages
+    /// included, is delivered as before. Survives
+    /// [`Self::with_fault_injection`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn delay_udp_intros(&mut self, delay: Duration) -> &mut Self {
+        self.udp_intro_delay = Some(delay);
+        if let Some(injector) = crate::node::network_bridge::get_fault_injector(&self.name) {
+            injector.lock().unwrap().udp_intro_delay = Some(delay);
+        }
+        self.install_fault_delivery_callback();
+        self
+    }
+
+    /// Makes every node start a UDP dial at once beside each QUIC-native
+    /// dial, as joiner and, unless `joiner_only`, as acceptor, so a pair is
+    /// often handed both a native and a UDP connection and the survivor rule
+    /// has to choose. As joiner only, an acceptor that takes inbound UDP
+    /// (a gateway) sees the joiner's UDP dial arrive inbound.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_udp_dial_beside_every_native_dial(&mut self, joiner_only: bool) -> &mut Self {
+        crate::operations::connect::native_wire_trace::force_udp_beside_native(
+            &self.name,
+            joiner_only,
+        );
+        self
+    }
+
+    /// Stops every native connection of this network sending its first-frame
+    /// probe, so one kept beside a UDP entry (option (b), 10.4 answer 2)
+    /// carries no frame from the peer and has to expire, leaving UDP.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn without_native_probes(&mut self) -> &mut Self {
+        crate::operations::connect::native_wire_trace::suppress_native_probe(&self.name);
+        self
+    }
+
+    /// Delays every QUIC-class datagram between any two nodes by `delay`,
+    /// one way; every other datagram is delivered as before. A test slows
+    /// native setups this way (each takes a few round trips) without slowing
+    /// UDP connects. Survives [`Self::with_fault_injection`] and
+    /// [`Self::clear_fault_injection`]. A datagram a drop rule or cut drops
+    /// is still dropped.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn delay_quic_datagrams(&mut self, delay: Duration) -> &mut Self {
+        self.quic_datagram_delay = Some(delay);
+        if let Some(injector) = crate::node::network_bridge::get_fault_injector(&self.name) {
+            injector.lock().unwrap().quic_datagram_delay = Some(delay);
         }
         self.install_fault_delivery_callback();
         self
@@ -2294,16 +2905,6 @@ impl QuicEndpointProbe {
             })
             .collect()
     }
-
-    /// Whether the probe covered at least one node and every node refused
-    /// it as `not_allowed`, i.e. had a live QUIC endpoint.
-    pub fn every_node_has_a_live_endpoint(&self) -> bool {
-        let outcomes = self.outcomes();
-        !outcomes.is_empty()
-            && outcomes
-                .iter()
-                .all(|(_, labels)| labels.as_slice() == ["not_allowed"])
-    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -2370,6 +2971,36 @@ impl SimNetwork {
     /// [`enable_hosting_time_control`]: Self::enable_hosting_time_control
     pub fn hosting_clock(&self) -> Option<crate::util::time_source::SharedMockTimeSource> {
         self.hosting_clock.clone()
+    }
+
+    /// Give every node this network builds `budget` as its transient
+    /// connection budget. Call before `start*`.
+    pub fn with_transient_budget(&mut self, budget: usize) -> &mut Self {
+        self.transient_budget_override = Some(budget);
+        // Patch already-built configs (see `with_hosting_budget`).
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.transient_budget = budget;
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.transient_budget = budget;
+        }
+        self
+    }
+
+    /// Give every node this network builds `base` as the base interval of its
+    /// connect-failure backoff, in place of `FREENET_BACKOFF_BASE_SECS` (which
+    /// the CI workflow sets to 5 s). A test whose outcome depends on how long
+    /// a failed joiner waits pins it here, so it means the same on every
+    /// machine. Call before `start*`.
+    pub fn with_connect_backoff_base(&mut self, base: Duration) -> &mut Self {
+        self.connect_backoff_base_override = Some(base);
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.connect_backoff_base = Some(base);
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.connect_backoff_base = Some(base);
+        }
+        self
     }
 
     /// Set the per-node hosting-cache byte budget (`max_hosting_storage`) for
@@ -2665,6 +3296,39 @@ impl SimNetwork {
         self
     }
 
+    /// Disable Plumtree broadcast-tree pruning (`#6471`) on every node in this
+    /// simulation by pinning `plumtree_floor_override` above the crate version.
+    /// Used by isolated fan-out A/B tests (such as `#5147`) whose leg-accounting
+    /// checks require a flat-fanout control arm.
+    #[allow(dead_code)]
+    pub fn disable_plumtree(&mut self) -> &mut Self {
+        let floor = Some(Self::SIM_MIGRATION_DISABLED_FLOOR);
+        self.plumtree_floor_override = floor;
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.plumtree_floor_override = floor;
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.plumtree_floor_override = floor;
+        }
+        self
+    }
+
+    /// Set the hash-first summary floor on every node, so a peer advertising a
+    /// version below `floor` (see `with_node_advertised_version`) is treated as
+    /// pre-hash-first: it is sent full-bytes summaries and no `SummaryRequest`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn with_hash_first_summaries_floor(&mut self, floor: (u8, u8, u16)) -> &mut Self {
+        let floor = Some(floor);
+        self.hash_first_summaries_floor_override = floor;
+        for (builder, _) in self.gateways.iter_mut() {
+            builder.config.hash_first_summaries_floor_override = floor;
+        }
+        for (builder, _) in self.nodes.iter_mut() {
+            builder.config.hash_first_summaries_floor_override = floor;
+        }
+        self
+    }
+
     /// Force the hash-first summary exchange OFF for this simulation by
     /// pinning the per-node floor to the unreachable
     /// [`Self::SIM_MIGRATION_DISABLED_FLOOR`], so every peer falls back to the
@@ -2878,6 +3542,7 @@ impl SimNetwork {
         // Always use VirtualTime for deterministic behavior
         let state = FaultInjectorState::new(self.with_quic_datagram_drops(config), fault_seed)
             .with_virtual_time(self.virtual_time.clone());
+        let state = self.carry_quic_datagram_cuts(state);
         set_fault_injector(
             &self.name,
             Some(std::sync::Arc::new(std::sync::Mutex::new(state))),
@@ -2929,6 +3594,7 @@ impl SimNetwork {
         let fault_seed = self.seed.wrapping_add(0xFA01_7777);
         let state = FaultInjectorState::new(self.with_quic_datagram_drops(config), fault_seed)
             .with_virtual_time(virtual_time);
+        let state = self.carry_quic_datagram_cuts(state);
         set_fault_injector(
             &self.name,
             Some(std::sync::Arc::new(std::sync::Mutex::new(state))),
@@ -3350,7 +4016,8 @@ impl SimNetwork {
             // Use deterministic port for simulation instead of querying system
             let port = self.allocate_deterministic_port(node_no);
             let keypair = crate::transport::TransportKeypair::new();
-            let addr: SocketAddr = (Ipv6Addr::LOCALHOST, port).into();
+            let ip = self.sim_ip(node_no);
+            let addr: SocketAddr = (ip, port).into();
             let peer_key_location = PeerKeyLocation::new(keypair.public().clone(), addr);
             // Use location computed from address for consistency with PeerKeyLocation::location()
             let location = Location::from_address(&addr);
@@ -3365,6 +4032,12 @@ impl SimNetwork {
                     // Default to usize::MAX so tests don't trigger streaming unless
                     // explicitly opted in via with_streaming_threshold().
                     streaming_threshold: Some(self.streaming_threshold.unwrap_or(usize::MAX)),
+                    // A simulation negotiates QUIC data with every pair unless the
+                    // test opts back into the legacy UDP transport with
+                    // `with_transport_quic("off")`. The values are pinned here so a
+                    // change of the node default does not move simulations.
+                    transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
+                    quic_data_percent: Some("100".to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3379,6 +4052,7 @@ impl SimNetwork {
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
+            config.plumtree_floor_override = self.plumtree_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()
@@ -3386,8 +4060,18 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            if let Some(budget) = self.transient_budget_override {
+                config.transient_budget = budget;
+            }
+            config.connect_backoff_base = self.connect_backoff_base_override;
+            // Pinned, like the QUIC mode and data share above: a default
+            // simulation decides no connect native, whatever this release's
+            // `QUIC_NATIVE_PERCENT` and `GATEWAY_NATIVE_JOIN_PERCENT` are. A test
+            // turns native on with `with_native_connect` / `with_native_gateway_join`.
+            config.native_connect_override = Some(0);
+            config.native_gateway_join_override = Some(0);
             config.key_pair = keypair;
-            config.network_listener_ip = Ipv6Addr::LOCALHOST.into();
+            config.network_listener_ip = ip.into();
             config.network_listener_port = port;
             config.with_own_addr(addr);
             config
@@ -3469,6 +4153,12 @@ impl SimNetwork {
                     // Default to usize::MAX so tests don't trigger streaming unless
                     // explicitly opted in via with_streaming_threshold().
                     streaming_threshold: Some(self.streaming_threshold.unwrap_or(usize::MAX)),
+                    // A simulation negotiates QUIC data with every pair unless the
+                    // test opts back into the legacy UDP transport with
+                    // `with_transport_quic("off")`. The values are pinned here so a
+                    // change of the node default does not move simulations.
+                    transport_quic: Some(crate::transport::quic::QuicMode::PREFER.to_string()),
+                    quic_data_percent: Some("100".to_string()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3482,6 +4172,7 @@ impl SimNetwork {
             config.hash_first_summaries_floor_override = self.hash_first_summaries_floor_override;
             config.ack_version_floor_override = self.ack_version_floor_override;
             config.broadcast_target_list_floor_override = self.broadcast_target_list_floor_override;
+            config.plumtree_floor_override = self.plumtree_floor_override;
             config.hosting_time_source_override = self
                 .hosting_clock
                 .clone()
@@ -3489,6 +4180,13 @@ impl SimNetwork {
             if let Some(budget) = self.hosting_budget_override {
                 std::sync::Arc::make_mut(&mut config.config).max_hosting_storage = budget;
             }
+            if let Some(budget) = self.transient_budget_override {
+                config.transient_budget = budget;
+            }
+            config.connect_backoff_base = self.connect_backoff_base_override;
+            // Pinned like the gateway site above: no native connect by default.
+            config.native_connect_override = Some(0);
+            config.native_gateway_join_override = Some(0);
             for GatewayConfig {
                 peer_key_location,
                 location,
@@ -3506,12 +4204,13 @@ impl SimNetwork {
                 Some(ports) => ports[node_no - self.number_of_gateways],
                 None => self.allocate_deterministic_port(node_no),
             };
-            let addr: SocketAddr = (Ipv6Addr::LOCALHOST, port).into();
+            let ip = self.sim_ip(node_no);
+            let addr: SocketAddr = (ip, port).into();
             // Use location computed from address for consistency with PeerKeyLocation::location().
             // This ensures the stored location matches what other peers compute when looking at our address.
             let location = Location::from_address(&addr);
             config.network_listener_port = port;
-            config.network_listener_ip = Ipv6Addr::LOCALHOST.into();
+            config.network_listener_ip = ip.into();
             config.key_pair = crate::transport::TransportKeypair::new();
             config.with_own_addr(addr);
             config
@@ -5266,7 +5965,7 @@ impl SimNetwork {
         });
 
         // Run the simulation
-        sim.run()
+        run_turmoil_on_virtual_time(&mut sim, &self.virtual_time)
     }
 
     /// Run a deterministic simulation with controlled events using Turmoil.
@@ -5389,7 +6088,9 @@ impl SimNetwork {
                 // client-request generator.
                 | SimOperation::AdvanceHostingClock { .. }
                 | SimOperation::CrashNode
-                | SimOperation::RecoverNode => event_ops.push(scheduled_op),
+                | SimOperation::RecoverNode
+                | SimOperation::SendSummaryRequest { .. }
+                | SimOperation::LiftInlineLegFault { .. } => event_ops.push(scheduled_op),
             }
         }
 
@@ -5455,6 +6156,12 @@ impl SimNetwork {
             AdvanceHostingClock(Duration),
             CrashNode(SocketAddr),
             RecoverNode(SocketAddr),
+            SendSummaryRequest {
+                from: NodeLabel,
+                target: SocketAddr,
+                key: ContractKey,
+            },
+            LiftInlineLegFault(ContractKey),
         }
 
         // Build a map of label -> list of (event_id, operation)
@@ -5497,6 +6204,22 @@ impl SimNetwork {
                         });
                     special_ops.insert(event_id, SpecialDispatch::RecoverNode(addr));
                 }
+                SimOperation::SendSummaryRequest { key, ref to } => {
+                    let target = *self.node_addresses.get(to).unwrap_or_else(|| {
+                        panic!("SendSummaryRequest: node {to:?} has no known address")
+                    });
+                    special_ops.insert(
+                        event_id,
+                        SpecialDispatch::SendSummaryRequest {
+                            from: scheduled_op.node.clone(),
+                            target,
+                            key,
+                        },
+                    );
+                }
+                SimOperation::LiftInlineLegFault { key } => {
+                    special_ops.insert(event_id, SpecialDispatch::LiftInlineLegFault(key));
+                }
                 op @ (SimOperation::Put { .. }
                 | SimOperation::Get { .. }
                 | SimOperation::Subscribe { .. }
@@ -5531,7 +6254,7 @@ impl SimNetwork {
             HashMap::new();
         // Pre-seeded contract stores for nodes with SeedContract operations.
         // Wrapped in Arc<Mutex> so closures can look up their store at
-        // startup (after seed_ops populates the map, before sim.run()).
+        // startup (after seed_ops populates the map, before the run).
         let contract_stores: Arc<
             Mutex<HashMap<NodeLabel, crate::wasm_runtime::InMemoryContractStore>>,
         > = Arc::new(Mutex::new(HashMap::new()));
@@ -5767,8 +6490,10 @@ impl SimNetwork {
         let label_to_key: HashMap<NodeLabel, _> = labels.into_iter().collect();
 
         // Clone the network name for the client closure (the outer
-        // `network_name` is still needed after `sim.run()` for topology capture).
+        // `network_name` is still needed after the run for topology capture).
         let network_name_for_client = network_name.clone();
+        // Ring slots, so `SendSummaryRequest` can reach the sender's OpManager.
+        let rings_for_client = self.shared_rings.clone();
 
         // Optional pre-operation join-convergence barrier (see
         // `wait_for_join_convergence_before_ops`). Captured by value into the
@@ -5794,6 +6519,8 @@ impl SimNetwork {
         // barrier's wall-clock for no change in what the metric measures.
         const PEER_READY_MIN_CONNECTIONS: usize = 1;
         let join_conn_threshold = PEER_READY_MIN_CONNECTIONS;
+        let join_record: Arc<std::sync::Mutex<Option<JoinConvergence>>> = Default::default();
+        let join_record_client = join_record.clone();
 
         // Register the test client that triggers controlled events
         sim.client("test", async move {
@@ -5828,9 +6555,21 @@ impl SimNetwork {
                             waited_secs = waited.as_secs(),
                             "controlled sim: ring join-convergence reached — firing operations"
                         );
+                        *join_record_client.lock().unwrap() = Some(JoinConvergence {
+                            reached: true,
+                            waited,
+                            joined,
+                            target,
+                        });
                         break;
                     }
                     if waited >= max_wait {
+                        *join_record_client.lock().unwrap() = Some(JoinConvergence {
+                            reached: false,
+                            waited,
+                            joined,
+                            target,
+                        });
                         tracing::warn!(
                             joined,
                             target,
@@ -5907,6 +6646,35 @@ impl SimNetwork {
                                 );
                             }
                         }
+                        SpecialDispatch::SendSummaryRequest { from, target, key } => {
+                            let op_manager = rings_for_client
+                                .get(from)
+                                .and_then(|slot| slot.lock().clone())
+                                .and_then(|ring| ring.upgrade_op_manager());
+                            let Some(op_manager) = op_manager else {
+                                panic!("SendSummaryRequest: node {from:?} has no live OpManager");
+                            };
+                            let sent = op_manager.try_notify_node_event(
+                                crate::message::NodeEvent::SendInterestMessage {
+                                    target: *target,
+                                    message: crate::message::InterestMessage::SummaryRequest {
+                                        hashes: vec![crate::ring::interest::contract_hash(key)],
+                                    },
+                                },
+                            );
+                            tracing::info!(
+                                event_id,
+                                node = %from,
+                                %target,
+                                contract = %key,
+                                queued = sent.is_ok(),
+                                "Sent SummaryRequest from a controlled event"
+                            );
+                        }
+                        SpecialDispatch::LiftInlineLegFault(key) => {
+                            crate::operations::update::inline_leg_fault_injection::seam::lift(key);
+                            tracing::info!(event_id, contract = %key, "Lifted inline-leg fault");
+                        }
                     }
                     // Let the effect settle before the next event.
                     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -5955,7 +6723,7 @@ impl SimNetwork {
         });
 
         // Run the simulation
-        let turmoil_result = sim.run();
+        let turmoil_result = run_turmoil_on_virtual_time(&mut sim, &self.virtual_time);
 
         // Capture topology snapshots BEFORE self is dropped (which clears them)
         let topology_snapshots = get_all_topology_snapshots(&network_name);
@@ -5998,6 +6766,7 @@ impl SimNetwork {
             crash_packets_dropped,
             summarize_wasm_calls,
             zombie_sweep_observations,
+            join_convergence: *join_record.lock().unwrap(),
         }
     }
 
@@ -6253,7 +7022,7 @@ impl SimNetwork {
         });
 
         // Run the simulation
-        sim.run()
+        run_turmoil_on_virtual_time(&mut sim, &self.virtual_time)
             .map_err(|e| anyhow::anyhow!("Turmoil simulation failed: {:?}", e))
     }
 
@@ -6684,6 +7453,11 @@ impl SimNetwork {
                 }
             }
 
+            // The native wire trace keeps the connection state as the run
+            // left it: the teardown below closes connections node by node.
+            #[cfg(any(test, feature = "testing"))]
+            crate::operations::connect::native_wire_trace::freeze_transports(&self.name);
+
             // Shutdown: abort chaos driver, time driver, then check node tasks
             if let Some(chaos) = chaos_driver {
                 chaos.abort();
@@ -7093,6 +7867,8 @@ impl Drop for SimNetwork {
         clear_zombie_sweep_observations(&self.name);
         remove_network_socket_registry(&self.name);
         clear_network_address_mappings(&self.name);
+        #[cfg(any(test, feature = "testing"))]
+        crate::transport::in_memory_socket::clear_network_nat(&self.name);
 
         // Remove only THIS network's callbacks. Clearing a process-global slot
         // here turned off crash enforcement for every other simulation still
@@ -7431,6 +8207,116 @@ use crate::contract::OperationMode;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A label's role is the segment before its id, whatever the network is
+    /// called: a network name containing "-gateway-" or "-node-" makes no
+    /// node a gateway, or the reverse.
+    #[test]
+    fn node_label_role_ignores_the_network_name() {
+        for network in [
+            "sim",
+            "native-gateway-join-off",
+            "a-node-b",
+            "x-gateway-1-node-2",
+        ] {
+            let gateway = NodeLabel::gateway(network, 3);
+            let node = NodeLabel::node(network, 4);
+            assert!(gateway.is_gateway() && !gateway.is_node(), "{gateway}");
+            assert!(node.is_node() && !node.is_gateway(), "{node}");
+            assert_eq!((gateway.number(), node.number()), (3, 4));
+        }
+        let (gateway, node) = (NodeLabel::from("gateway-0"), NodeLabel::from("node-7"));
+        assert!(gateway.is_gateway() && !gateway.is_node());
+        assert!(node.is_node() && !node.is_gateway());
+    }
+
+    /// The helper moves VirtualTime with turmoil's clock: after a run whose client
+    /// sleeps 5 s, VirtualTime reads 5 s, within a tick or two.
+    #[test]
+    fn run_turmoil_on_virtual_time_moves_the_clock_with_the_run() {
+        use crate::simulation::TimeSource;
+        let time = VirtualTime::new();
+        let mut sim = turmoil::Builder::new()
+            .simulation_duration(Duration::from_secs(60))
+            .build();
+        sim.client("sleeper", async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(())
+        });
+        run_turmoil_on_virtual_time(&mut sim, &time).expect("the run succeeds");
+        let now = Duration::from_nanos(time.now_nanos());
+        assert!(
+            now >= Duration::from_secs(5)
+                && now <= Duration::from_secs(5) + Duration::from_millis(10),
+            "VirtualTime followed the run: {now:?}"
+        );
+    }
+
+    /// Every turmoil runner goes through `run_turmoil_on_virtual_time`, checked in
+    /// each runner's own body. A runner that stepped turmoil any other way
+    /// (`sim.run()`, `turmoil::Sim::run(&mut sim)`) would leave the network's
+    /// VirtualTime at 0, and no QUIC timer or time-based fault rule would fire in
+    /// its runs.
+    #[test]
+    fn turmoil_runners_move_virtual_time() {
+        /// The body of the function whose definition starts with `signature`, by
+        /// brace matching from its first `{`, with comments stripped. The
+        /// signature must occur once, so the scan cannot land on another one.
+        fn fn_body(src: &str, signature: &str) -> String {
+            assert_eq!(
+                src.matches(signature).count(),
+                1,
+                "`{signature}` must occur exactly once in the scraped source"
+            );
+            let start = src.find(signature).expect("counted above");
+            let open = start + src[start..].find('{').expect("the function has a body");
+            let mut depth = 0usize;
+            for (i, byte) in src.bytes().enumerate().skip(open) {
+                match byte {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return crate::contract::source_pin_util::strip_comments(
+                                &src[open + 1..i],
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced braces in `{signature}`");
+        }
+        // The code before the first test module, so this test's own literals
+        // are not scanned.
+        let production = |src: &'static str| {
+            src.split("\n#[cfg(test)]\nmod ")
+                .next()
+                .expect("split yields at least one part")
+        };
+        let runners = production(include_str!("testing_impl.rs"));
+        let standalone = production(include_str!("testing_impl/turmoil_runner.rs"));
+        for (source, signature) in [
+            (runners, "    pub fn run_simulation<R, F, Fut>("),
+            (runners, "    pub fn run_controlled_simulation("),
+            (runners, "    pub fn run_fdev_test<R>("),
+            (
+                standalone,
+                "pub fn run_turmoil_simulation<R>(config: TurmoilConfig)",
+            ),
+        ] {
+            let body = fn_body(source, signature);
+            assert_eq!(
+                body.matches("run_turmoil_on_virtual_time(&mut sim").count(),
+                1,
+                "`{signature}` steps turmoil through the helper, once"
+            );
+            assert!(
+                !body.contains(".run()") && !body.contains("Sim::run("),
+                "`{signature}` steps turmoil some other way"
+            );
+        }
+    }
 
     #[test]
     fn next_free_sim_port_skips_taken_ports_and_wraps() {
@@ -7976,8 +8862,12 @@ mod tests {
         for label in &labels {
             let config = sim.node_config_mut(label);
             assert!(
-                config.config.network_api.quic_settings().is_none(),
-                "QUIC is off by default"
+                config.config.network_api.quic_settings().is_some(),
+                "QUIC is on (prefer, 100% data) in a simulation unless the test turns it off"
+            );
+            assert_eq!(
+                config.config.network_api.quic_data_percent.as_deref(),
+                Some("100")
             );
             assert_eq!(config.advertised_version_override, None);
             assert_eq!(config.quic_idle_timeout_override, None);
@@ -8125,27 +9015,100 @@ mod tests {
         );
     }
 
+    /// `drop_quic_datagrams_between_after` lets its bytes through and then
+    /// drops the pair's QUIC datagrams, and a replaced fault injector takes the
+    /// count over: the cut stays where it was, it does not reopen.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_quic_datagram_cut_keeps_its_count_across_a_replaced_injector() {
+        use crate::transport::in_memory_socket::SimulationSocket;
+        use futures::FutureExt;
+        const NETWORK: &str = "quic-datagram-cut-e5b6";
+        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 6, 2, 0x5940_E5B6_0021).await;
+        let labels = labels_in_order(&sim);
+        let addr = |label: &NodeLabel| sim.all_node_addresses()[label];
+        let (a, b) = (addr(&labels[0]), addr(&labels[1]));
+        let quic = [0xC0u8; 100];
+        sim.drop_quic_datagrams_between_after(&labels[0], &labels[1], Duration::ZERO, 250);
+        let mut sockets = HashMap::new();
+        for at in [a, b] {
+            crate::transport::in_memory_socket::register_address_network(at, NETWORK);
+            sockets.insert(at, SimulationSocket::bind(at).await.unwrap());
+        }
+        let delivered = |from: SocketAddr, to: SocketAddr| {
+            sockets[&from]
+                .send_to(&quic, to)
+                .now_or_never()
+                .expect("an in-memory send never waits")
+                .unwrap();
+            let mut buf = [0u8; 128];
+            matches!(sockets[&to].recv_from(&mut buf).now_or_never(), Some(Ok(_)))
+        };
+        // 100 and 200 through, then the injector is replaced twice.
+        assert!(delivered(a, b));
+        assert!(delivered(b, a));
+        sim.with_fault_injection(crate::simulation::FaultConfig::default());
+        sim.clear_fault_injection();
+        // 300 crosses 250 and is still delivered; every one after is dropped.
+        assert!(delivered(a, b));
+        assert!(!delivered(b, a), "the count carried over");
+        assert!(!delivered(a, b));
+    }
+
     /// In a running simulation a node with `transport-quic = "shadow"`
     /// has a QUIC ingress on its socket (a QUIC-class datagram from a
-    /// stranger is refused as not allowed), and a node left off has none.
+    /// stranger is refused as not allowed, or on a gateway, which admits
+    /// native joins from unknown sources, queued as forwarded), and a node
+    /// left off has none.
     #[tokio::test(flavor = "current_thread")]
     async fn transport_quic_builds_the_endpoint_of_a_running_simulated_node() {
+        quic_endpoint_of_a_running_simulated_node(
+            "shadow",
+            "quic-running-endpoint-e5a1",
+            crate::transport::metrics::QuicIngressOutcome::NotAllowed,
+        )
+        .await;
+    }
+
+    /// A `prefer` gateway admits native joins from unknown sources, so it
+    /// queues a stranger's datagram (`Forwarded`); the `shadow` gateway of the
+    /// test above, which keeps application data on UDP, does not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prefer_gateway_queues_a_strangers_datagram_for_admission() {
+        quic_endpoint_of_a_running_simulated_node(
+            "prefer",
+            "quic-running-endpoint-prefer-e5a2",
+            crate::transport::metrics::QuicIngressOutcome::Forwarded,
+        )
+        .await;
+    }
+
+    async fn quic_endpoint_of_a_running_simulated_node(
+        mode: &'static str,
+        network: &'static str,
+        gateway_outcome: crate::transport::metrics::QuicIngressOutcome,
+    ) {
         use crate::transport::in_memory_socket::deliver_packet_to_network;
         use crate::transport::metrics::{QuicIngressOutcome, TRANSPORT_METRICS};
-        const NETWORK: &str = "quic-running-endpoint-e5a1";
-        let mut sim = SimNetwork::new(NETWORK, 1, 1, 7, 3, 6, 1, 0x5940_E5A1_0012).await;
+        let mut sim = SimNetwork::new(network, 1, 1, 7, 3, 6, 1, 0x5940_E5A1_0012).await;
         let labels = labels_in_order(&sim);
-        sim.with_node_transport_quic(&labels[0], "shadow");
+        sim.with_node_transport_quic(&labels[0], mode);
+        // The second node must have no QUIC endpoint, which is no longer the
+        // simulation default.
+        sim.with_node_transport_quic(&labels[1], "off");
         let _handles = sim
             .start_with_rand_gen::<rand::rngs::SmallRng>(0x5940_E5A1_0012, 1, 1)
             .await;
+        // `labels[0]` is the gateway (one gateway, one node): a `prefer` one
+        // queues a stranger's datagram for admission, a `shadow` one refuses it.
+        assert!(labels[0].is_gateway(), "premise: labels[0] is the gateway");
         let targets: Vec<(SocketAddr, SocketAddr, QuicIngressOutcome)> = [
-            (&labels[0], 1, QuicIngressOutcome::NotAllowed),
+            (&labels[0], 1, gateway_outcome),
             (&labels[1], 2, QuicIngressOutcome::NoIngress),
         ]
         .into_iter()
         .map(|(label, port, expected)| {
-            let stranger = SocketAddr::from(([10, 201, 39, 1], port));
+            let stranger =
+                SocketAddr::from(([10, 201, if mode == "prefer" { 40 } else { 39 }, 1], port));
             (sim.all_node_addresses()[label], stranger, expected)
         })
         .collect();
@@ -8161,7 +9124,7 @@ mod tests {
                     tokio::time::Instant::now() < deadline,
                     "{target} never read the datagram"
                 );
-                deliver_packet_to_network(NETWORK, target, initial.clone(), stranger);
+                deliver_packet_to_network(network, target, initial.clone(), stranger);
                 sim.advance_time(Duration::from_millis(100));
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -8181,6 +9144,116 @@ mod tests {
         // starts none.
         assert!(sim.quic_accept_loop_started(&labels[0]));
         assert!(!sim.quic_accept_loop_started(&labels[1]));
+    }
+
+    /// In a running simulation a node with `transport-quic` and a
+    /// `total-bandwidth-limit` runs its egress cap on the network's
+    /// `VirtualTime` (the clock of its QUIC endpoint): the cap's clock is the
+    /// simulated clock, the node's sends are charged to it, and over the run
+    /// the bytes charged stay within `burst + rate * elapsed` of simulated
+    /// time. A node without QUIC keeps its cap on `RealTime`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_simulated_quic_node_runs_its_egress_cap_on_virtual_time() {
+        use crate::simulation::TimeSource;
+        const NETWORK: &str = "quic-sim-egress-cap-d2a";
+        const RATE: usize = 128 * 1024;
+        let mut sim = SimNetwork::new(NETWORK, 1, 2, 7, 3, 6, 2, 0xD2A0_0001).await;
+        let labels = labels_in_order(&sim);
+        sim.with_transport_quic("prefer")
+            .with_node_transport_quic(&labels[2], "off");
+        for label in &labels {
+            sim.with_node_total_bandwidth_limit(label, RATE);
+        }
+        let _handles = sim
+            .start_with_rand_gen::<rand::rngs::SmallRng>(0xD2A0_0001, 1, 1)
+            .await;
+        let started = sim.virtual_time().now_nanos();
+        // Run until 30 simulated seconds have passed and both QUIC nodes
+        // have sent something (their connections formed), however long the
+        // host takes in wall time; the deadline only ends a stuck run.
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
+        loop {
+            sim.advance_time(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let charged = labels[..2].iter().all(|label| {
+                sim.egress_cap_reading(label)
+                    .flatten()
+                    .is_some_and(|cap| cap.charged_bytes > 0)
+            });
+            if charged && sim.virtual_time().now_nanos() - started >= 30_000_000_000 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the QUIC nodes never sent anything"
+            );
+        }
+        let elapsed_ns = sim.virtual_time().now_nanos() - started;
+        assert!(elapsed_ns >= 30_000_000_000, "{elapsed_ns} ns elapsed");
+        for label in &labels[..2] {
+            let cap = sim
+                .egress_cap_reading(label)
+                .expect("the node bound its socket")
+                .unwrap_or_else(|| panic!("{label} has no egress cap"));
+            assert_eq!(cap.rate_bytes_per_sec, RATE as u64);
+            assert_eq!(
+                cap.now_nanos,
+                sim.virtual_time().now_nanos(),
+                "{label}: the cap reads the simulated clock"
+            );
+            assert!(cap.charged_bytes > 0, "{label}: its sends are charged");
+            assert!(
+                cap.charged_bytes as u128
+                    <= cap.burst_bytes as u128
+                        + RATE as u128 * u128::from(elapsed_ns) / 1_000_000_000,
+                "{label}: {} bytes charged in {elapsed_ns} ns",
+                cap.charged_bytes
+            );
+            // The bucket refuses what exceeds it, and asks for a wait in
+            // simulated time: advancing the simulated clock by that wait,
+            // and no less, lets the same datagram through.
+            const DATAGRAM: usize = 1200;
+            let mut refused = None;
+            for _ in 0..(cap.burst_bytes as usize / DATAGRAM + 8) {
+                match sim.egress_cap_take(label, DATAGRAM).expect("a cap") {
+                    Ok(()) => {}
+                    Err(wait) => {
+                        refused = Some(wait);
+                        break;
+                    }
+                }
+            }
+            let wait = refused.unwrap_or_else(|| panic!("{label}: the cap never refused"));
+            assert!(wait > Duration::ZERO, "{label}");
+            assert!(
+                sim.egress_cap_take(label, DATAGRAM)
+                    .expect("a cap")
+                    .is_err(),
+                "{label}: still refused with no simulated time passed"
+            );
+            sim.advance_time(wait + Duration::from_millis(1));
+            assert!(
+                sim.egress_cap_take(label, DATAGRAM).expect("a cap").is_ok(),
+                "{label}: admitted after the simulated wait"
+            );
+        }
+        // Without QUIC the cap keeps RealTime: simulated time does not move
+        // it. Compared across one large simulated step, so how long the host
+        // stalled in wall time does not matter.
+        let reading = |sim: &SimNetwork| {
+            sim.egress_cap_reading(&labels[2])
+                .unwrap()
+                .expect("a cap on the node without QUIC")
+                .now_nanos
+        };
+        let before = reading(&sim);
+        const STEP: Duration = Duration::from_secs(100_000);
+        sim.advance_time(STEP);
+        let moved = reading(&sim) - before;
+        assert!(
+            u128::from(moved) < STEP.as_nanos() / 2,
+            "the node without QUIC runs its cap on RealTime, it moved {moved} ns"
+        );
     }
 
     /// Watches the QUIC ingress outcomes of some addresses for a test, and
@@ -8260,6 +9333,54 @@ mod tests {
             code.iter()
                 .all(|line| !line.contains("network_api.quic_settings()")),
             "`build` must not read the bare `network_api` settings"
+        );
+    }
+
+    /// `build` gives the breaker this node's role, so a gateway takes the
+    /// gateway cooldown and never the peer's 24 h (#5940, B prerequisite).
+    #[test]
+    fn build_passes_the_gateway_role_to_the_breaker_gate() {
+        let source = include_str!("network_bridge/p2p_protoc.rs");
+        let flat: String = method_body(source, "    pub async fn build(")
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let gate = flat
+            .find("letquic=crate::transport::quic::breaker::gate(")
+            .expect("`build` runs the breaker gate");
+        let end = gate + flat[gate..].find(".await;").expect("awaited");
+        assert!(
+            flat[gate..end].contains(
+                "crate::transport::quic::breaker::BreakerRole::from_is_gateway(config.is_gateway),)"
+            ),
+            "the gate's last argument is the role from `config.is_gateway`"
+        );
+    }
+
+    /// `build` records the QUIC endpoint state telemetry reports when QUIC is
+    /// already off before the bind (#5940 UDP removal, phase A): from the
+    /// breaker's result, after the gate, as code and not in a comment.
+    #[test]
+    fn build_records_the_endpoint_state_after_the_breaker_gate() {
+        let source = include_str!("network_bridge/p2p_protoc.rs");
+        let flat: String = method_body(source, "    pub async fn build(")
+            .lines()
+            .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let gate = flat
+            .find("letquic=crate::transport::quic::breaker::gate(")
+            .expect("`build` runs the breaker gate");
+        let record = flat
+            .find("endpoint_state_before_bind(&config.config.network_api,quic.settings.is_some(),)")
+            .expect("`build` decides the state from the gate's settings");
+        assert!(record > gate, "the state is decided after the gate");
+        assert!(
+            flat[record..].contains("TRANSPORT_METRICS.set_quic_endpoint_state(state)"),
+            "`build` records it"
         );
     }
 

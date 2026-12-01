@@ -51,17 +51,21 @@
 //! long as the session, so a message already in a channel when its path ends is
 //! still delivered. One still waiting for room in a full channel is dropped with
 //! the path and counted. [`Action::EnableData`] lets the path send data once both bits are
-//! set. Only `send_control_bounded` is called on it: no node code sends data yet,
-//! and a peer that sends none costs nothing here.
+//! set, and from then on the session's [`QuicPathState::data_route`] gives the
+//! connection the path to send its data on ([`super::data_route`]). With no route
+//! it sends on UDP, and the path carries control frames only.
 
+mod native;
 #[cfg(test)]
 pub(in crate::transport) mod tests;
+
+pub(crate) use native::NativeDial;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -72,29 +76,192 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::data_route::{DataRoute, RouteNote, UdpShorts};
 use super::machine::{
-    Action, BackoffSeed, CONTROL_SEND_TIMEOUT, Event, FallbackCause, Inputs, Outcome, Role,
-    UpgradeMachine,
+    Action, BackoffSeed, CONTROL_SEND_TIMEOUT, Event, FALLBACK_CHURN_WINDOW, FallbackCause, Inputs,
+    Outcome, RECENT_FALLBACKS_MAX, Role, UpgradeMachine,
 };
-use super::policy::QuicPolicy;
+use super::policy::{QuicPathPermits, QuicPolicy};
 use crate::config::{GlobalExecutor, GlobalRng};
-use crate::node::background_task_monitor::LateRegistrar;
 use crate::simulation::{RealTime, TimeSource, VirtualTime};
+use crate::transport::boundary::QuicPathEnd;
 use crate::transport::crypto::TransportPublicKey;
 use crate::transport::metrics::{QuicCloseCode, QuicFallback, QuicUpgradeOutcome};
-use crate::transport::peer_connection::UpgradeSender;
+use crate::transport::peer_connection::UdpSender;
 use crate::transport::peer_connection::inbound_budget::SharedInboundBudget;
+use crate::transport::peer_connection::native_connection::NativePeerConnection;
+use crate::transport::quic::config::QuicRateLimit;
 use crate::transport::quic::control::ControlError;
 use crate::transport::quic::identity::PeerKey;
+use crate::transport::quic::native::waiters::NativeWaiters;
+use crate::transport::quic::path::pacer::{LimitPacer, SendPacer};
 use crate::transport::quic::path::{
     BoundedSend, QuicDataInbox, QuicDataSenders, QuicPath, QuicPathLimits, data_channels,
 };
-use crate::transport::quic::{QuicConnection, QuicEndpoint, QuicIncoming, QuicPeerPermit};
+use crate::transport::quic::{
+    EndpointAttempt, JoinerIncoming, QuicConnection, QuicEndpoint, QuicIncoming, QuicPeerPermit,
+};
 use crate::transport::symmetric_message::DeclineReason;
 use crate::transport::symmetric_message::UpgradeControl;
 use crate::transport::{
     QuicErrorKind, QuicRefusal, Socket, TRANSPORT_METRICS, normalize_mapped_addr,
 };
+
+/// A native join that completed at a gateway: the connection, the version
+/// in the joiner's Hello, and the joiner's charge against the connection
+/// cap, held until the node promotes the connection or it closes.
+pub(in crate::transport::quic) struct GatewayJoined {
+    pub(in crate::transport::quic) connection: QuicConnection,
+    pub(in crate::transport::quic) version: (u8, u8, u16),
+    pub(in crate::transport::quic) charge: crate::transport::quic::JoinerCharge,
+}
+
+/// An admitted native join at a gateway (`quic::admission`): the handshake
+/// and the Hello exchange, within [`NATIVE_JOIN_WINDOW`] on `clock`, where
+/// the exchange includes the client's acknowledgement of the gateway's Hello
+/// (a close stops retransmission, so closing earlier could lose it). A join
+/// that gets this far is handed to the node ([`QuicUpgrades::hand_off_join`]);
+/// any other end says what to count.
+pub(in crate::transport::quic) async fn establish_gateway_join<T: TimeSource>(
+    joiner: JoinerIncoming,
+    clock: &T,
+) -> Result<GatewayJoined, crate::transport::metrics::GatewayAdmission> {
+    use crate::transport::metrics::GatewayAdmission;
+    use crate::transport::quic::JoinerError;
+    // The window counts from the moment the join was queued, so a join that
+    // waited for a slot has that much less (and holds its cap charge for the
+    // window in all, not the window plus the wait).
+    let queued_for = joiner.queued_at().map_or(Duration::ZERO, |at| {
+        Duration::from_nanos(clock.now_nanos().saturating_sub(at))
+    });
+    let start = clock.now().saturating_sub(queued_for);
+    let window = NATIVE_JOIN_WINDOW.saturating_sub(queued_for);
+    if window.is_zero() {
+        return Err(GatewayAdmission::HandshakeFailed);
+    }
+    let Some(established) = clock.timeout(window, joiner.establish()).await else {
+        return Err(GatewayAdmission::HandshakeFailed);
+    };
+    // The joiner's charge against the connection cap travels with the
+    // connection: a failed handshake or an elapsed window drops it with the
+    // future above, a failed Hello here.
+    let (connection, charge) = match established {
+        Ok(established) => established,
+        Err(JoinerError::Unproven) => return Err(GatewayAdmission::Unproven),
+        Err(JoinerError::Handshake(error)) => {
+            tracing::debug!(%error, "An admitted native join's handshake failed");
+            return Err(GatewayAdmission::HandshakeFailed);
+        }
+    };
+    let own =
+        crate::transport::quic::native::setup::own_hello(connection.inner().remote_address(), 0);
+    let left = NATIVE_JOIN_WINDOW.saturating_sub(clock.now().saturating_sub(start));
+    match crate::transport::quic::native::exchange::exchange_confirmed(
+        &connection,
+        &own,
+        false,
+        clock,
+        left,
+    )
+    .await
+    {
+        Ok(peer) => Ok(GatewayJoined {
+            connection,
+            version: peer.version,
+            charge,
+        }),
+        Err(error) => {
+            tracing::debug!(%error, "An admitted native join's Hello exchange failed");
+            Err(GatewayAdmission::HelloFailed)
+        }
+    }
+}
+
+/// [`establish_gateway_join`], closing a completed join at once and counting
+/// it `joined`: a gateway with no node to hand joins to.
+#[cfg(test)]
+pub(in crate::transport::quic) async fn join_gateway<T: TimeSource>(
+    joiner: JoinerIncoming,
+    clock: &T,
+) -> crate::transport::metrics::GatewayAdmission {
+    match establish_gateway_join(joiner, clock).await {
+        Ok(joined) => {
+            joined
+                .connection
+                .close(crate::transport::metrics::QuicCloseCode::NodeDroppedPeer);
+            crate::transport::metrics::GatewayAdmission::Joined
+        }
+        Err(outcome) => outcome,
+    }
+}
+
+/// Admitted joins waiting for [`run_gateway_joins`] to take them.
+const GATEWAY_JOIN_QUEUE: usize = 64;
+
+/// Gateway joins [`run_gateway_joins`] runs at once. At the global admission
+/// rate (`admission::GLOBAL_RATE_PER_SEC`, 50 a second plus a burst of 50)
+/// and the join window (8 s) at most about 450 run at once, so this binds only
+/// if joins outlive their window, which their own timeout prevents.
+const GATEWAY_JOINS_MAX: usize = 512;
+
+/// The registered task that runs every admitted gateway join
+/// ([`establish_gateway_join`], then [`QuicUpgrades::hand_off_join`]) as a future of its own, at most [`GATEWAY_JOINS_MAX`]
+/// at once (the queue backs up past that, and a full queue gives admissions
+/// back). A join that panics is counted (`join_panicked`) and logged, and the
+/// task goes on. Once the queue's sender is gone (the hub dropped), it
+/// finishes the joins it holds and parks, as the attempt router does, so the
+/// monitor does not read its end as a failure.
+async fn run_gateway_joins(
+    mut queue: mpsc::Receiver<JoinerIncoming>,
+    clock: PathClock,
+    hub: Weak<QuicUpgrades>,
+) {
+    use crate::transport::metrics::GatewayAdmission;
+    use futures::FutureExt;
+    use futures::stream::{FuturesUnordered, StreamExt};
+    let mut running = FuturesUnordered::new();
+    let mut open = true;
+    loop {
+        tokio::select! {
+            joiner = queue.recv(), if open && running.len() < GATEWAY_JOINS_MAX => match joiner {
+                Some(joiner) => {
+                    let (clock, hub) = (clock.clone(), hub.clone());
+                    running.push(
+                        std::panic::AssertUnwindSafe(async move {
+                            match establish_gateway_join(joiner, &clock).await {
+                                Ok(joined) => match hub.upgrade() {
+                                    Some(hub) => hub.hand_off_join(joined),
+                                    // The stack is gone (a rebuild replaced
+                                    // it, or the node is stopping): the join
+                                    // is dropped, which closes it.
+                                    None => GatewayAdmission::StackGone,
+                                },
+                                Err(outcome) => outcome,
+                            }
+                        })
+                        .catch_unwind(),
+                    );
+                }
+                None => open = false,
+            },
+            Some(ended) = running.next(), if !running.is_empty() => {
+                let outcome = ended.unwrap_or_else(|_| {
+                    tracing::error!("A gateway join panicked");
+                    GatewayAdmission::JoinPanicked
+                });
+                TRANSPORT_METRICS.record_gateway_admission(outcome);
+            }
+            else => break,
+        }
+    }
+    tracing::debug!("Gateway join task stopped; parking");
+    drop(queue);
+    std::future::pending::<()>().await;
+}
+
+/// How long an admitted native join has for its handshake and Hello: a
+/// native setup's window (`native::setup::NATIVE_WINDOW`).
+const NATIVE_JOIN_WINDOW: Duration = crate::transport::quic::native::setup::NATIVE_WINDOW;
 
 /// Pending events of one session. Peer-sent messages are dropped when it is full
 /// (`try_send`), and the session's own tasks wait for room.
@@ -145,6 +312,23 @@ impl DeclineGate {
 pub(in crate::transport) enum PathClock {
     Real(RealTime),
     Virtual(VirtualTime),
+}
+
+impl PathClock {
+    /// The wall clock: the system's, or in a simulation the Unix epoch plus the
+    /// network's virtual time, so a simulation can place a ramp start on it.
+    /// The real arm reads `SystemTime::now()`, not the path's time source,
+    /// which is monotonic with no epoch to compare a Unix ramp start against.
+    /// A backward step of the system clock lowers the share; that recycles
+    /// nothing (a path with data is never rechecked), so a pair carrying data
+    /// stays, but a pair whose next session starts during the step may lose
+    /// its bit until the clock is back.
+    pub(in crate::transport) fn wall_now(&self) -> std::time::SystemTime {
+        match self {
+            Self::Real(_) => std::time::SystemTime::now(),
+            Self::Virtual(time) => std::time::UNIX_EPOCH + Duration::from_nanos(time.now_nanos()),
+        }
+    }
 }
 
 impl TimeSource for PathClock {
@@ -325,6 +509,14 @@ struct Attempt {
     /// A routed connection attempt is finishing its handshake.
     establishing: bool,
     path: Option<Arc<QuicPath>>,
+    /// What a connection reads to send data on `path`, once both sides set the
+    /// data bit. The route's worker is not in `tasks`: it outlives the attempt
+    /// to hand what it holds to UDP.
+    route: Option<DataRoute>,
+    /// The session's [`Session::routed`], set while `route` is held. Cleared when
+    /// the attempt goes, which happens only under the session's lock, as is the
+    /// node's `quic_live_data_paths` gauge the route's path raised.
+    routed: Option<Arc<AtomicBool>>,
     /// The dial or establish task, the control sends and the path's pump.
     tasks: Vec<JoinHandle<()>>,
 }
@@ -337,6 +529,8 @@ impl Attempt {
             allow: None,
             establishing: false,
             path: None,
+            route: None,
+            routed: None,
             tasks: Vec::new(),
         }
     }
@@ -346,6 +540,12 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
+        }
+        if let Some(routed) = &self.routed {
+            routed.store(false, Ordering::Release);
+        }
+        if let Some(route) = &self.route {
+            route.path().end_as_data_path();
         }
     }
 }
@@ -359,6 +559,15 @@ struct SessionState {
     /// When this node sent its Offer or Accept, on the session clock, until
     /// the path is established.
     setup_started: Option<Duration>,
+    /// Why this node closed the latest path's connection, if it did: read when
+    /// the path's fallback is counted, which may be after the attempt that
+    /// held the path is gone.
+    close_record: Option<crate::transport::quic::CloseRecord>,
+    /// The label each recent fallback was counted under, oldest first, as
+    /// the machine keeps their causes (`machine::RECENT_FALLBACKS_MAX`): a
+    /// churned fallback is counted at the session's end under the label its
+    /// fallback had, not one resolved then against a later path's record.
+    fallback_labels: VecDeque<(Duration, FallbackCause, QuicFallback)>,
 }
 
 /// One UDP session's upgrade. The driver, the connection and a newer session of
@@ -374,6 +583,18 @@ struct Session {
     budget: SharedInboundBudget,
     /// Where every path of this session delivers data.
     data: QuicDataSenders,
+    /// What a path's short queue falls back on.
+    udp: Arc<dyn UdpShorts>,
+    /// What paces each path's data sends, when the connection has a bandwidth
+    /// limit (`path::pacer`): the connection's token bucket. `None` with no
+    /// limit.
+    pacer: Option<Arc<dyn SendPacer>>,
+    /// Whether the live attempt may hold a data route, read without the lock by
+    /// every send of the connection ([`Self::data_route`]). Set only after the
+    /// route is in place and cleared when the attempt goes, both under the lock,
+    /// so `false` is always true of the route: a node without one never takes
+    /// the lock to send. `true` may be stale, and the lock then decides.
+    routed: Arc<AtomicBool>,
     /// When an active path of this session last heard from the peer, on [`Self::now`].
     /// Half of the connection's `ReceiptStamp`. Written from the path's watch
     /// because the path runs on another clock in simulation.
@@ -401,8 +622,32 @@ pub(in crate::transport) struct QuicUpgrades {
     /// throttles the warning; the exported count is
     /// `quic_upgrade_inbox_overflow`.
     inbox_overflow: AtomicU64,
+    /// Native servers waiting for their peer's attempt, which the router hands
+    /// every native attempt to (`native::waiters`). Filled only by the native
+    /// accept.
+    native: Arc<NativeWaiters>,
+    /// The node's one punch budget, charged by every native setup in either
+    /// role (`native` module).
+    punch_budget: crate::transport::quic::native::punch::PunchBudget,
+    /// Slots for native setups at once, `QuicPolicy::native_setups_max`.
+    native_setups: Arc<tokio::sync::Semaphore>,
+    /// The queue of admitted gateway joins (`quic::admission`), read by the
+    /// registered task that runs them ([`run_gateway_joins`]). Set by
+    /// [`Self::spawn_attempt_router`] only when the endpoint admits joins.
+    gateway_joins: std::sync::OnceLock<mpsc::Sender<JoinerIncoming>>,
+    /// Where completed gateway joins go: the node's inbound connections
+    /// (`InboundConnectionHandler`). Set once by the listener; without it a
+    /// completed join is closed ([`Self::hand_off_join`]).
+    join_handoff: std::sync::OnceLock<mpsc::Sender<NativePeerConnection>>,
+    /// The node's bandwidth settings, which pace a native connection's data
+    /// as a session's settings pace an upgrade path's.
+    native_rate: crate::transport::quic::config::QuicRateLimit,
     #[cfg(any(test, feature = "testing"))]
     trace: Option<super::sim_trace::NodeTrace>,
+    /// Where a test's paths keep their node-wide counts in place of
+    /// `TRANSPORT_METRICS`.
+    #[cfg(test)]
+    test_counters: Option<&'static crate::transport::metrics::QuicDataCounters>,
 }
 
 impl QuicUpgrades {
@@ -411,12 +656,17 @@ impl QuicUpgrades {
         policy: QuicPolicy,
         local_key: TransportPublicKey,
         path_clock: PathClock,
+        native_rate: crate::transport::quic::config::QuicRateLimit,
         #[cfg(any(test, feature = "testing"))] trace: Option<super::sim_trace::NodeTrace>,
     ) -> Arc<Self> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(trace) = &trace {
             trace.register_permits(policy.permits().clone());
         }
+        let native_setups = Arc::new(tokio::sync::Semaphore::new(policy.native_setups_max()));
+        // Native joiners at a gateway count against the same cap as paths
+        // (`admission`, item 5); until this runs none is admitted.
+        endpoint.attach_joiner_cap(policy.permits().clone());
         Arc::new(Self {
             endpoint,
             policy,
@@ -427,8 +677,16 @@ impl QuicUpgrades {
             seeds: Mutex::new(SeedStore::new(SEED_STORE_ENTRIES)),
             next_session: AtomicU64::new(1),
             inbox_overflow: AtomicU64::new(0),
+            native: Arc::default(),
+            punch_budget: crate::transport::quic::native::punch::PunchBudget::default(),
+            native_setups,
+            gateway_joins: std::sync::OnceLock::new(),
+            join_handoff: std::sync::OnceLock::new(),
+            native_rate,
             #[cfg(any(test, feature = "testing"))]
             trace,
+            #[cfg(test)]
+            test_counters: None,
         })
     }
 
@@ -436,16 +694,30 @@ impl QuicUpgrades {
     /// session of its address. It holds this value weakly, so it does not keep
     /// the endpoint alive, and it parks when `attempts` closes, as the accept loop
     /// does, since the monitor reads any end of a registered task as a failure.
-    pub(in crate::transport) fn spawn_attempt_router(
+    ///
+    /// Each task it starts is handed to `register`: the node's monitor for
+    /// the first endpoint, the rebuild loop for one built in place of a dead
+    /// one (`quic::rebuild`).
+    pub(in crate::transport) fn spawn_attempt_router_with(
         self: &Arc<Self>,
-        registrar: &LateRegistrar,
-        mut attempts: mpsc::Receiver<QuicIncoming>,
+        register: &mut dyn FnMut(&'static str, JoinHandle<()>),
+        mut attempts: mpsc::Receiver<EndpointAttempt>,
     ) {
         let hub = Arc::downgrade(self);
+        let availability = self.endpoint.availability();
         let handle = GlobalExecutor::spawn(async move {
             while let Some(incoming) = attempts.recv().await {
+                // #6184: once the endpoint is not Up, a panic in a quinn
+                // driver may have poisoned its lock, which `ignore`, `retry`
+                // and `accept` unwrap: an attempt queued before the death
+                // would panic this monitored task. Dropping it is safe
+                // (quinn's `Incoming::drop` skips a poisoned lock).
+                if availability.get() != crate::transport::quic::QuicAvailability::Up {
+                    drop(incoming);
+                    continue;
+                }
                 match hub.upgrade() {
-                    Some(hub) => hub.route(incoming),
+                    Some(hub) => hub.dispatch(incoming),
                     None => incoming.ignore(),
                 }
             }
@@ -453,12 +725,128 @@ impl QuicUpgrades {
             drop(attempts);
             std::future::pending::<()>().await;
         });
-        registrar.register("quic_attempt_router", handle);
+        register("quic_attempt_router", handle);
+        if self.endpoint.gateway_admission_enabled() {
+            let (joins, queue) = mpsc::channel(GATEWAY_JOIN_QUEUE);
+            if self.gateway_joins.set(joins).is_ok() {
+                let clock = self.path_clock.clone();
+                let handle =
+                    GlobalExecutor::spawn(run_gateway_joins(queue, clock, Arc::downgrade(self)));
+                register("quic_gateway_joins", handle);
+            }
+        }
     }
 
-    /// Hand `incoming` to the session of its address, without waiting. With no
-    /// session, or one whose inbox is full, the attempt is ignored and counted:
-    /// the client retransmits its Initial, as after a lost datagram.
+    /// Route one attempt: an admitted joiner to the queue of gateway joins
+    /// ([`run_gateway_joins`]); an attempt from an address allowed as native
+    /// only to a native waiter, never to an upgrade session; any other to the
+    /// session of its address.
+    fn dispatch(&self, attempt: EndpointAttempt) {
+        let incoming = match attempt {
+            EndpointAttempt::Allowed(incoming) => incoming,
+            EndpointAttempt::Joiner(joiner) => {
+                self.queue_gateway_join(joiner);
+                return;
+            }
+        };
+        if incoming.is_native() {
+            let route = self.native.route(incoming);
+            tracing::debug!(?route, "Routed a native QUIC connection attempt");
+        } else {
+            self.route(incoming);
+        }
+    }
+
+    /// The node's QUIC path permits, which an endpoint built in place of this
+    /// one's counts against too (`quic::rebuild`), so the cap holds across
+    /// endpoints.
+    pub(in crate::transport) fn permits(&self) -> &QuicPathPermits {
+        self.policy.permits()
+    }
+
+    /// The native waiters the router hands native attempts to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::transport) fn native_waiters(&self) -> &Arc<NativeWaiters> {
+        &self.native
+    }
+
+    /// Hand an admitted joiner to the task that runs gateway joins. A full
+    /// queue, or none (an endpoint that does not admit joins), drops it,
+    /// which gives its admission back.
+    fn queue_gateway_join(&self, mut joiner: JoinerIncoming) {
+        use crate::transport::metrics::GatewayAdmission;
+        let Some(joins) = self.gateway_joins.get() else {
+            joiner.ignore();
+            return;
+        };
+        joiner.stamp(self.path_clock.now_nanos());
+        if let Err(refused) = joins.try_send(joiner) {
+            let joiner = match refused {
+                mpsc::error::TrySendError::Full(joiner) => {
+                    TRANSPORT_METRICS.record_gateway_admission(GatewayAdmission::JoinQueueFull);
+                    tracing::debug!(
+                        source = %joiner.source(),
+                        "Gateway join queue full; dropping an admitted join"
+                    );
+                    joiner
+                }
+                mpsc::error::TrySendError::Closed(joiner) => joiner,
+            };
+            joiner.ignore();
+        }
+    }
+
+    /// Where completed gateway joins go (`InboundConnectionHandler`). Only
+    /// the first call counts.
+    pub(in crate::transport) fn set_join_handoff(
+        &self,
+        to_node: mpsc::Sender<NativePeerConnection>,
+    ) {
+        drop(self.join_handoff.set(to_node));
+    }
+
+    /// Hand a completed gateway join to the node as an inbound native
+    /// connection holding the joiner's charge, without waiting: counted
+    /// `joined`. With no room in the hand-off queue, or no node to take it,
+    /// the join is closed and counted `handoff_full`.
+    pub(in crate::transport::quic) fn hand_off_join(
+        &self,
+        joined: GatewayJoined,
+    ) -> crate::transport::metrics::GatewayAdmission {
+        use crate::transport::metrics::GatewayAdmission;
+        let Some(to_node) = self.join_handoff.get() else {
+            joined
+                .connection
+                .close(crate::transport::metrics::QuicCloseCode::NodeDroppedPeer);
+            return GatewayAdmission::HandoffFull;
+        };
+        let remote = normalize_mapped_addr(joined.connection.inner().remote_address());
+        // The joiner proved its key in the handshake.
+        let proven = crate::transport::quic::identity::proven_client_key(joined.connection.inner());
+        let connection = self
+            .native_connection(joined.connection, joined.version, remote)
+            .with_joiner_charge(joined.charge);
+        match to_node.try_send(connection) {
+            Ok(()) => {
+                // Handed over: a later setup to this peer, at this address
+                // and key, draws on its allowance.
+                if let Some(key) = proven {
+                    self.punch_budget.mark_proven_joined(
+                        remote,
+                        key.transport_key(),
+                        self.path_clock.now(),
+                    );
+                }
+                GatewayAdmission::Joined
+            }
+            // Dropping the connection closes it and releases the charge.
+            Err(_) => {
+                tracing::debug!(%remote, "No room to hand a native join to the node; closing it");
+                GatewayAdmission::HandoffFull
+            }
+        }
+    }
+
     fn route(&self, incoming: QuicIncoming) {
         let addr = incoming.source();
         let sender = self.routes.get(&addr).map(|route| route.value().1.clone());
@@ -490,15 +878,18 @@ impl QuicUpgrades {
 
     /// Start the upgrade of a new UDP session. The inbox is what its paths deliver
     /// to, for the connection's `recv`.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::transport) fn open_session<S: Socket, T: TimeSource>(
         self: &Arc<Self>,
         remote: SocketAddr,
         remote_version: Option<(u8, u8, u16)>,
         budget: SharedInboundBudget,
         quic_receipt_nanos: Arc<AtomicU64>,
-        sender: UpgradeSender<S, T>,
+        sender: UdpSender<S, T>,
+        rate_limit: Option<QuicRateLimit>,
         time: T,
     ) -> (QuicPathState, QuicDataInbox) {
+        let sender = Arc::new(sender);
         let (data, data_inbox) = data_channels();
         let (inbox, inbox_rx) = mpsc::channel(SESSION_INBOX_CAPACITY);
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
@@ -515,6 +906,12 @@ impl QuicUpgrades {
             inbox,
             budget,
             data,
+            udp: sender.clone(),
+            // On the path's clock, the one a send's deadlines run on.
+            pacer: rate_limit
+                .and_then(|limit| LimitPacer::new(limit, self.path_clock.clone()))
+                .map(|pacer| Arc::new(pacer) as Arc<dyn SendPacer>),
+            routed: Arc::new(AtomicBool::new(false)),
             quic_receipt_nanos,
             now: Arc::new(move || clock.now()),
             state: Mutex::new(SessionState {
@@ -523,6 +920,8 @@ impl QuicUpgrades {
                 peer_key: None,
                 ended: false,
                 setup_started: None,
+                close_record: None,
+                fallback_labels: VecDeque::new(),
             }),
         });
         let driver = GlobalExecutor::spawn(report_panics(
@@ -563,8 +962,110 @@ impl QuicUpgrades {
         reported
     }
 
+    /// What a test's trace notes of a data-share decision for `peer`: the pair's
+    /// bucket and the share now (`slice`).
+    #[cfg(any(test, feature = "testing"))]
+    fn share_note(&self, peer: &TransportPublicKey, caps: u32) -> String {
+        let (share, now) = self
+            .trace_ramp()
+            .unwrap_or((self.policy.share(), self.path_clock.wall_now()));
+        format!(
+            "data share: bucket {}, percent {}, caps {caps}",
+            super::slice::bucket(&self.local_key, peer),
+            share.percent_at(now),
+        )
+    }
+
+    /// The ramp a test's trace gives, and the wall clock now to read it at,
+    /// for a node with no `quic-data-percent`. A start before the epoch (one
+    /// before the run began, on the virtual wall clock) moves both forward by
+    /// the same amount: the share reads only the time since the start.
+    #[cfg(any(test, feature = "testing"))]
+    fn trace_ramp(&self) -> Option<(super::policy::DataShare, std::time::SystemTime)> {
+        if self.policy.percent_set() {
+            return None;
+        }
+        let trace = self.trace.as_ref()?;
+        // The emergency-stop release has no ramp, whatever this build's
+        // `QUIC_DATA_RAMP_START` is, so the node reads the fixed share.
+        if trace.runs_without_ramp() {
+            return Some((
+                super::policy::DataShare::Fixed(super::policy::QUIC_DATA_PERCENT),
+                self.path_clock.wall_now(),
+            ));
+        }
+        let start = trace.data_ramp_start()?;
+        let shift = Duration::from_secs(start.min(0).unsigned_abs());
+        let share = super::policy::DataShare::Ramp {
+            start_unix_secs: start.max(0).unsigned_abs(),
+        };
+        Some((share, self.path_clock.wall_now() + shift))
+    }
+
+    /// Whether this node's data bit can still come on ([`QuicPolicy::bit_may_come_on`]).
+    /// A test's trace may give the ramp a start of its own.
+    fn bit_may_come_on(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((share, _)) = self.trace_ramp() {
+            return self.policy.bit_may_come_on_with(share);
+        }
+        self.policy.bit_may_come_on()
+    }
+
+    /// This node's caps on a path to `peer`, from the share at the wall clock now
+    /// ([`QuicPolicy::own_caps`]). A test's trace may give the ramp a start of
+    /// its own.
+    fn own_caps(&self, peer: &TransportPublicKey) -> u32 {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((share, now)) = self.trace_ramp() {
+            return self.policy.own_caps_with(share, &self.local_key, peer, now);
+        }
+        self.policy
+            .own_caps(&self.local_key, peer, self.path_clock.wall_now())
+    }
+
     fn file_seed(&self, key: &TransportPublicKey, session: u64, seed: BackoffSeed) {
         self.seeds.lock().file(key, session, seed);
+    }
+}
+
+/// Why this node closed the session's latest path, if it recorded why.
+fn closed_for(state: &SessionState) -> Option<QuicPathEnd> {
+    state.close_record.as_ref().and_then(|record| record.get())
+}
+
+/// The counter label of a fallback cause. A path this node closed itself
+/// (`closed_for`, recorded before the close is sent) ends for quinn as
+/// `LocallyClosed`, which reads as a lost connection (`Reset`) here, as does a
+/// send failing on it afterwards; it is counted by the recorded reason instead,
+/// so a peer's reset and this node's own close are told apart. Only `Reset` is
+/// relabelled: any other cause says the path ended some other way first. Of the
+/// path ends, only the ones a closer records for this node's own close get a
+/// local label; `ClosedByPeer` and `Lost` describe no close of this node's and
+/// stay `reset` should one ever be recorded.
+fn fallback_label(cause: FallbackCause, closed_for: Option<QuicPathEnd>) -> QuicFallback {
+    match cause {
+        FallbackCause::Idle => QuicFallback::Idle,
+        FallbackCause::Reset => match closed_for {
+            None => QuicFallback::Reset,
+            Some(QuicPathEnd::Stalled | QuicPathEnd::NotAcknowledging) => {
+                QuicFallback::LivenessClosed
+            }
+            Some(
+                QuicPathEnd::SendAborts
+                | QuicPathEnd::PeerOverBudget
+                | QuicPathEnd::RefusedData
+                | QuicPathEnd::PeerRefusedData
+                | QuicPathEnd::ReceiveTaskPanicked
+                | QuicPathEnd::ClosedLocally,
+            ) => QuicFallback::LocallyClosed,
+            Some(QuicPathEnd::ClosedByPeer | QuicPathEnd::Lost) => QuicFallback::Reset,
+        },
+        FallbackCause::Protocol => QuicFallback::Protocol,
+        FallbackCause::DowngradeReceived => QuicFallback::DowngradeReceived,
+        FallbackCause::EndpointDown => QuicFallback::EndpointDown,
+        FallbackCause::SessionEndedReceived => QuicFallback::SessionEndedReceived,
+        FallbackCause::OverBudgetReceived => QuicFallback::OverBudgetReceived,
     }
 }
 
@@ -575,8 +1076,9 @@ impl Session {
         if state.ended {
             match event {
                 SessionEvent::Incoming(incoming) => incoming.ignore(),
+                // The session ended while this dial was out.
                 SessionEvent::Connected { connection, .. } => {
-                    connection.close(QuicCloseCode::Downgrade)
+                    connection.close(QuicCloseCode::SessionEnded)
                 }
                 SessionEvent::Upgrade(_)
                 | SessionEvent::ConnectFailed { .. }
@@ -624,10 +1126,21 @@ impl Session {
     }
 
     fn step(&self, state: &mut SessionState, event: Event) -> Vec<Action> {
+        let key = state.peer_key.clone();
+        let own_caps = || {
+            key.as_ref().map_or(0, |key| {
+                let caps = self.hub.own_caps(key);
+                self.note_share(key, caps);
+                caps
+            })
+        };
+        let bit_may_come_on = || self.hub.bit_may_come_on();
         let inputs = Inputs {
             now: (self.now)(),
             sample: GlobalRng::random_range(0.0..1.0),
             policy: &self.hub.policy,
+            own_caps: &own_caps,
+            bit_may_come_on: &bit_may_come_on,
         };
         state.machine.step(inputs, event)
     }
@@ -707,10 +1220,16 @@ impl Session {
                     }
                 }
             }
-            // No counter yet, and at a share of 0 it does not happen. Not in
-            // `QuicUpgradeOutcome`: that array is at 32, the longest serde and
-            // `Default` take, so a data count needs a labelled set of its own.
-            Outcome::DataEnabled => {}
+            // Not in `QuicUpgradeOutcome`, which is at 32, the longest array serde
+            // and `Default` take: `quic_enabled_data_paths` (`metrics::quic_data`).
+            Outcome::DataEnabled => {
+                if let Some(path) = state.attempt.as_ref().and_then(|held| held.path.as_ref()) {
+                    path.stats().node().record_data_enabled();
+                }
+            }
+            // Not a fallback, and counted by its close code
+            // (`quic_close_sent_recycle_for_data`, `quic_close_received_recycle_for_data`).
+            Outcome::RecycledForData { .. } => {}
             Outcome::Declined { reason, uncharged } => {
                 count(declined(reason));
                 if uncharged {
@@ -736,16 +1255,39 @@ impl Session {
             } else {
                 C::SessionEndedSetup
             }),
-            Outcome::Fallback(cause) => TRANSPORT_METRICS.record_quic_fallback(
-                match cause {
-                    FallbackCause::Idle => QuicFallback::Idle,
-                    FallbackCause::Reset => QuicFallback::Reset,
-                    FallbackCause::Protocol => QuicFallback::Protocol,
-                    FallbackCause::DowngradeReceived => QuicFallback::DowngradeReceived,
-                    FallbackCause::EndpointDown => QuicFallback::EndpointDown,
-                },
-                self.remote,
-            ),
+            Outcome::Fallback(cause) => {
+                let label = fallback_label(cause, closed_for(state));
+                // As the machine keeps them (`note_fallback`).
+                state
+                    .fallback_labels
+                    .retain(|(at, _, _)| now.saturating_sub(*at) <= FALLBACK_CHURN_WINDOW);
+                if state.fallback_labels.len() == RECENT_FALLBACKS_MAX {
+                    state.fallback_labels.pop_front();
+                }
+                state.fallback_labels.push_back((now, cause, label));
+                TRANSPORT_METRICS.record_quic_fallback(label, self.remote)
+            }
+            // Recorded by the machine in the same step as its fallback.
+            Outcome::CarryingFallback(cause) => {
+                let label = match state.fallback_labels.back() {
+                    Some((_, counted, label)) if *counted == cause => *label,
+                    _ => fallback_label(cause, closed_for(state)),
+                };
+                TRANSPORT_METRICS.record_quic_carried_fallback(label, self.remote)
+            }
+            // The machine reports the fallbacks it remembers within its window
+            // oldest first, so the oldest remembered one of the same cause
+            // within the window is this one.
+            Outcome::ChurnedFallback(cause) => {
+                let label = match state.fallback_labels.iter().position(|(at, counted, _)| {
+                    *counted == cause && now.saturating_sub(*at) <= FALLBACK_CHURN_WINDOW
+                }) {
+                    Some(at) => state.fallback_labels.remove(at).map(|(_, _, label)| label),
+                    None => None,
+                }
+                .unwrap_or_else(|| fallback_label(cause, None));
+                TRANSPORT_METRICS.record_quic_churned_fallback(label, self.remote)
+            }
         }
     }
 
@@ -898,32 +1440,120 @@ impl Session {
         Box::new(move || stamp.store(now().as_nanos() as u64, Ordering::Release))
     }
 
-    fn enable_data(&self, state: &SessionState, attempt: u32) {
+    /// Both sides set the data bit, so the path takes the connection's data.
+    ///
+    /// No check of the peer's version: the bit it sent proves it reads. The
+    /// first release to read (0.2.154) is the first that can set the bit, since
+    /// every earlier one has no known caps, clears the bit on decode and sends 0,
+    /// and a build that cannot read sets no bit (`QUIC_DATA_RECEIVER_READY`). A
+    /// node rolled back has restarted, so its paths are gone and it negotiates
+    /// again from what it runs now.
+    fn enable_data(&self, state: &mut SessionState, attempt: u32) {
         debug_assert!(state.machine.carries_data(), "attempt {attempt}");
-        let path = state
-            .attempt
-            .as_ref()
-            .filter(|held| held.id == attempt)
-            .and_then(|held| held.path.as_ref());
-        if let Some(path) = path {
-            path.enable_data();
+        let Some(held) = state.attempt.as_mut().filter(|held| held.id == attempt) else {
+            return;
+        };
+        let Some(path) = held.path.as_ref() else {
+            return;
+        };
+        // The machine enables data once per activation. A second route would
+        // leave the first one's worker and queue with nobody sending to them.
+        debug_assert!(
+            held.route.is_none(),
+            "attempt {attempt} has a route already"
+        );
+        if held.route.is_some() {
+            return;
         }
+        path.enable_data();
+        if let Some(pacer) = &self.pacer {
+            path.pace_with(Arc::clone(pacer));
+        }
+        let (route, worker) = DataRoute::new(
+            Arc::clone(path),
+            self.hub.path_clock.clone(),
+            Arc::clone(&self.udp),
+            self.route_note(),
+        );
+        held.route = Some(route);
+        held.routed = Some(Arc::clone(&self.routed));
+        self.routed.store(true, Ordering::Release);
+        // Lowered by a refusal or by the attempt's drop, whichever is first.
+        path.count_as_data_path();
+        // Bounded by the path: it ends when the connection does and what it holds
+        // is gone, so the handle is not monitored and is not in `held.tasks`.
+        drop(GlobalExecutor::spawn(report_panics(self.remote, worker)));
+    }
+
+    /// The path to send this connection's data on: the live attempt's, once both
+    /// sides set the data bit (the attempt holds a route only then), unless the
+    /// peer refused data or the path is suspect ([`QuicPath::is_suspect`]: a send
+    /// timed out with nothing acknowledged, so new data goes on UDP until the peer
+    /// acknowledges again). `None` in shadow and after a teardown, which takes the
+    /// attempt under this same lock in the step that leaves `Active`, so a path
+    /// that ended stops taking sends at once. The lock is short and never held
+    /// across an await. A route read just before a teardown still works: what it
+    /// takes goes on UDP.
+    ///
+    /// With no route, as in shadow and with QUIC off on the peer, it reads one
+    /// atomic and takes no lock.
+    fn data_route(&self) -> Option<DataRoute> {
+        if !self.routed.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.state.lock();
+        let route = state.attempt.as_ref()?.route.as_ref()?;
+        if route.path().is_suspect() {
+            return None;
+        }
+        if !route.path().sends_data() {
+            // A refusal is for good on this path, so its route is off the fast
+            // path too. A new attempt sets the flag again under this lock.
+            self.routed.store(false, Ordering::Release);
+            return None;
+        }
+        Some(route.clone())
+    }
+
+    /// Where a route records what its sends did, in a test.
+    fn route_note(&self) -> RouteNote {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            RouteNote::new(self.hub.trace.clone(), self.remote, self.id)
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        RouteNote::default()
     }
 
     fn build_path(&self, state: &mut SessionState, attempt: u32, connection: QuicConnection) {
         // At once, not when the peer's bit arrives: the peer's first stream can
         // overtake the frame that carries it.
-        let limits = if state.machine.accepts_data() {
+        #[cfg_attr(not(any(test, feature = "testing")), allow(unused_mut))]
+        let mut limits = if state.machine.accepts_data() {
             QuicPathLimits::DEFAULT
         } else {
             QuicPathLimits::SHADOW
         };
+        #[cfg(any(test, feature = "testing"))]
+        if self
+            .hub
+            .trace
+            .as_ref()
+            .is_some_and(|trace| trace.refuses_data_while_advertising())
+        {
+            limits = QuicPathLimits::SHADOW;
+        }
+        #[cfg(test)]
+        {
+            limits.counters = self.hub.test_counters;
+        }
         let (path, controls) = QuicPath::with_budget(
             connection,
             self.hub.path_clock.clone(),
             limits,
             self.budget.clone(),
             self.data.clone(),
+            Some(self.hub.endpoint.buffer_budget()),
         );
         let pump = spawn_pump(
             attempt,
@@ -935,6 +1565,7 @@ impl Session {
         );
         if let Some(held) = state.attempt.as_mut() {
             held.tasks.push(pump);
+            state.close_record = Some(path.close_record());
             held.path = Some(Arc::new(path));
         }
     }
@@ -961,7 +1592,10 @@ impl Session {
     }
 
     /// Send a control frame on the live attempt's path, bounded, in a task. The
-    /// only kind of send a shadow path makes.
+    /// only kind of send a path without both data bits makes. The frame's
+    /// stream is reserved here, before the task runs (`QuicPath::control_first`),
+    /// so data enabled later in the same step (a client's `ReadyAck`) does not
+    /// take the peer's stream slots ahead of it.
     fn send_control(
         &self,
         state: &mut SessionState,
@@ -974,11 +1608,12 @@ impl Session {
         let Some(path) = held.path.as_ref().map(Arc::clone) else {
             return;
         };
+        let first = path.control_first();
         let clock = self.hub.path_clock.clone();
         let inbox = self.inbox.clone();
         held.tasks.push(GlobalExecutor::spawn(async move {
             let outcome = path
-                .send_control_bounded(&clock, CONTROL_SEND_TIMEOUT, control)
+                .send_control_first(&clock, CONTROL_SEND_TIMEOUT, control, first)
                 .await;
             report(&inbox, SessionEvent::ControlSent { attempt, outcome }).await;
         }));
@@ -989,8 +1624,14 @@ impl Session {
             return;
         };
         // Only the teardown of an active path ends one, so this is where its
-        // age is known.
-        if let Some(since) = held.gauge.active_since {
+        // age is known. A recycle for data (either side's) is no failure and
+        // comes about a recheck after activation, so it is left out of the
+        // ages: counted in them it would fill `lt_1m` / `lt_10m` through the
+        // ramp and hide real short-lived paths. It is counted by its close
+        // code alone.
+        if let Some(since) = held.gauge.active_since
+            && code != QuicCloseCode::RecycleForData
+        {
             TRANSPORT_METRICS
                 .record_quic_path_closed((self.now)().saturating_sub(since), self.remote);
         }
@@ -1004,6 +1645,41 @@ impl Session {
                     "path carried data: refused {}, delivered {}",
                     stats.count(Q::RefusedNotAcceptingData),
                     stats.count(Q::DeliveredShort) + stats.count(Q::AnnouncedStream)
+                )
+            });
+            self.note(|| {
+                use crate::transport::quic::path::QuicInboundOutcome as Q;
+                format!(
+                    "path closed refusing data: {}",
+                    path.stats().count(Q::ClosedRefusingData)
+                )
+            });
+            self.note(|| {
+                use crate::transport::quic::path::QuicSendEvent as E;
+                let stats = path.stats();
+                format!(
+                    "path was suspect: entered {}, left {}",
+                    stats.send_event_count(E::SuspectEntered),
+                    stats.send_event_count(E::SuspectLeft)
+                )
+            });
+            self.note(|| {
+                use crate::transport::quic::path::QuicSendEvent as E;
+                format!(
+                    "path stall-closed: {}, first closed by this node with: {:?}",
+                    path.stats().send_event_count(E::StalledClosed),
+                    path.closed_with()
+                )
+            });
+            self.note(|| {
+                use crate::transport::quic::path::QuicSendResult as R;
+                let stats = path.stats();
+                format!(
+                    "path sent data: sent {}, maybe {}, on udp {}, dropped {}",
+                    stats.send_total(R::Sent),
+                    stats.send_total(R::MaybeDelivered),
+                    stats.send_total(R::NotOpenedUdp) + stats.send_total(R::FailedUdp),
+                    stats.send_total(R::Dropped)
                 )
             });
         }
@@ -1074,7 +1750,8 @@ impl Session {
             older.end();
         }
         let backoff = self.hub.seeds.lock().seed_for(&key);
-        let own_caps = self.hub.policy.own_caps(&self.hub.local_key, &key);
+        let own_caps = self.hub.own_caps(&key);
+        self.note_share(&key, own_caps);
         let sends = {
             let mut state = self.state.lock();
             if state.ended {
@@ -1105,6 +1782,19 @@ impl Session {
             if state.ended {
                 return;
             }
+            // A session that ends under a data path (`quic_session_ended_with_data_path_*`):
+            // one whose route the peer has not refused data on.
+            let data_path = state.attempt.as_ref().and_then(|held| {
+                let since = held.gauge.active_since?;
+                let route = held.route.as_ref()?;
+                route
+                    .path()
+                    .sends_data()
+                    .then(|| (route.path().stats().node(), since))
+            });
+            if let Some((counters, since)) = data_path {
+                counters.record_session_ended_with_data_path((self.now)().saturating_sub(since));
+            }
             let actions = self.step(&mut state, Event::SessionEnded);
             let sends = self.apply(&mut state, actions);
             debug_assert!(
@@ -1128,6 +1818,15 @@ impl Session {
             });
         }
         self.note(|| "session ended".to_string());
+    }
+
+    /// Note a data-share decision for the peer in a test's trace
+    /// (`data share: bucket B, percent P, caps C`).
+    fn note_share(&self, peer: &TransportPublicKey, caps: u32) {
+        #[cfg(any(test, feature = "testing"))]
+        self.note(|| self.hub.share_note(peer, caps));
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = (peer, caps);
     }
 
     /// Write a line to a test's trace, when it has one.
@@ -1207,7 +1906,7 @@ impl Drop for EndOnExit {
 async fn drive<S: Socket, T: TimeSource>(
     session: Arc<Session>,
     mut inbox: mpsc::Receiver<SessionEvent>,
-    sender: UpgradeSender<S, T>,
+    sender: Arc<UdpSender<S, T>>,
     time: T,
 ) {
     let _end = EndOnExit(Arc::clone(&session));
@@ -1256,7 +1955,7 @@ async fn drive<S: Socket, T: TimeSource>(
                     }
                     let offer = UpgradeControl::Offer { attempt, caps };
                     session.note(|| format!("sent {offer:?}"));
-                    match sender.send(offer).await {
+                    match sender.send_upgrade(offer).await {
                         // Before the driver reads the inbox again, so no reply
                         // to this offer can be stepped first.
                         Ok(()) => sends.extend(session.take(Event::OfferSent { attempt })),
@@ -1278,7 +1977,7 @@ async fn drive<S: Socket, T: TimeSource>(
                         session.count_decline_sent(reason);
                     }
                     session.note(|| format!("sent {control:?}"));
-                    if let Err(error) = sender.send(control).await {
+                    if let Err(error) = sender.send_upgrade(control).await {
                         tracing::debug!(%error, ?control, "QUIC upgrade reply not sent");
                     }
                 }
@@ -1290,9 +1989,12 @@ async fn drive<S: Socket, T: TimeSource>(
 /// How a new connection joins its node's upgrades. With QUIC off, or with an
 /// endpoint that could not be built, it holds no upgrades. Holds them weakly: the
 /// listener owns them, and a handler must not keep the endpoint alive after it.
+/// Clones share one place: when the node rebuilds its endpoint
+/// (`quic::rebuild`) the listener points it at the new upgrades
+/// ([`Self::replace`]), and every clone sees them.
 #[derive(Clone, Default)]
 pub(in crate::transport) struct UpgradeSite {
-    upgrades: Weak<QuicUpgrades>,
+    upgrades: Arc<parking_lot::RwLock<Weak<QuicUpgrades>>>,
     #[cfg(any(test, feature = "testing"))]
     trace: Option<super::sim_trace::NodeTrace>,
 }
@@ -1304,14 +2006,22 @@ impl UpgradeSite {
         local_addr: SocketAddr,
     ) -> Self {
         Self {
-            upgrades: upgrades.map_or_else(Weak::new, Arc::downgrade),
+            upgrades: Arc::new(parking_lot::RwLock::new(
+                upgrades.map_or_else(Weak::new, Arc::downgrade),
+            )),
             #[cfg(any(test, feature = "testing"))]
             trace: crate::transport::in_memory_socket::quic_upgrade_trace_at(local_addr),
         }
     }
 
     pub(in crate::transport) fn upgrades(&self) -> Option<Arc<QuicUpgrades>> {
-        self.upgrades.upgrade()
+        self.upgrades.read().upgrade()
+    }
+
+    /// Point this site, and every clone of it, at `upgrades`: those of an
+    /// endpoint the node built in place of a dead one (`quic::rebuild`).
+    pub(in crate::transport) fn replace(&self, upgrades: Option<&Arc<QuicUpgrades>>) {
+        *self.upgrades.write() = upgrades.map_or_else(Weak::new, Arc::downgrade);
     }
 
     /// Where this node's upgrade messages are recorded for a test.
@@ -1330,6 +2040,18 @@ pub(in crate::transport) struct QuicPathState {
 }
 
 impl QuicPathState {
+    /// Whether this session paces its paths' data sends.
+    #[cfg(test)]
+    pub(in crate::transport) fn paces_data(&self) -> bool {
+        self.session.pacer.is_some()
+    }
+
+    /// The pacer this session gives its paths, if any.
+    #[cfg(test)]
+    pub(in crate::transport) fn pacer(&self) -> Option<Arc<dyn SendPacer>> {
+        self.session.pacer.clone()
+    }
+
     /// An upgrade message arrived on the UDP session. Never waits: `recv` calls
     /// this. A message dropped on a full inbox costs what a lost datagram costs,
     /// and the machine's deadlines cover that.
@@ -1379,38 +2101,9 @@ impl QuicPathState {
         }
     }
 
-    /// Send `payload` as a Short on this session's path if it may carry data, and
-    /// otherwise hand it back. For a simulation to carry a real message before any
-    /// node code sends on a path (`QuicUpgradeTrace::send_shorts_on_paths`).
-    #[cfg(any(test, feature = "testing"))]
-    pub(in crate::transport) fn send_short_on_path(
-        &self,
-        payload: Vec<u8>,
-    ) -> std::result::Result<(), Vec<u8>> {
-        let path = self
-            .session
-            .state
-            .lock()
-            .attempt
-            .as_ref()
-            .and_then(|held| held.path.as_ref().map(Arc::clone))
-            .filter(|path| path.sends_data());
-        let Some(path) = path else {
-            return Err(payload);
-        };
-        let session = Arc::clone(&self.session);
-        drop(GlobalExecutor::spawn(async move {
-            let clock = session.hub.path_clock.clone();
-            let outcome = path
-                .send_short_bounded(
-                    &clock,
-                    crate::transport::quic::path::SendDeadlines::short(payload.len() as u64),
-                    &payload,
-                )
-                .await;
-            session.note(|| format!("sent a short on the path: {outcome:?}"));
-        }));
-        Ok(())
+    /// See [`Session::data_route`].
+    pub(in crate::transport) fn data_route(&self) -> Option<DataRoute> {
+        self.session.data_route()
     }
 
     /// The stamp the session's active path writes.

@@ -36,15 +36,22 @@
 //! [`TransportPublicKey`]: super::TransportPublicKey
 //! [`TimeSource`]: crate::simulation::TimeSource
 
+pub(crate) mod admission;
 pub(crate) mod breaker;
+pub(crate) mod budget;
 pub(crate) mod cid;
 pub(crate) mod config;
 pub(crate) mod control;
 pub(crate) mod error;
+pub(crate) mod fatal_exit;
 pub(crate) mod framing;
 pub(crate) mod identity;
 pub(crate) mod liveness;
+pub(crate) mod native;
+#[cfg(any(test, feature = "quic-panic-injection"))]
+pub(crate) mod panic_injection;
 pub(crate) mod path;
+pub(crate) mod rebuild;
 pub(crate) mod recycle;
 pub(crate) mod runtime;
 pub(crate) mod socket;
@@ -55,25 +62,26 @@ mod memory_tests;
 #[cfg(test)]
 pub(crate) mod test_tls;
 #[cfg(test)]
-mod tests;
+pub(in crate::transport) mod tests;
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::Socket;
 use super::crypto::{TransportKeypair, TransportPublicKey};
-use super::demux::{DemuxSocket, QuicSourcePermit};
+use super::demux::{DemuxSocket, QuicJoinerMark, QuicSourcePermit};
 use super::metrics::{QuicCloseCode, TRANSPORT_METRICS};
 use crate::config::GlobalExecutor;
 use crate::node::background_task_monitor::LateRegistrar;
 use crate::simulation::TimeSource;
 use identity::{PeerKey, QuicIdentity};
 use liveness::EndpointHealth;
+use upgrade::policy::{QuicJoinerPermit, QuicPathPermit, QuicPathPermits};
 
 pub(crate) use config::QuicSettings;
 pub(crate) use liveness::QuicAvailability;
@@ -81,13 +89,21 @@ pub(crate) use liveness::QuicAvailabilityWatch;
 
 /// Whether the node may use QUIC: the `transport-quic` config key.
 ///
-/// Off is the default on every platform, and must stay the default on
-/// Windows until the crash-loop breaker works there (#6031): the breaker is
-/// unix-only ([`breaker`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// An unset key is [`QuicMode::default_mode`]: prefer on every platform. Peers
+/// everywhere, gateways on Windows and gateways on a unix platform with no boot
+/// identity count short runs that panicked in QUIC code instead of detecting
+/// crashes ([`breaker`]); that rule was confirmed on a real Windows machine
+/// before Windows defaulted to an endpoint (#6031), and peers on unix moved
+/// to it in #6151. The default is decided when the value is read and
+/// never written to `config.toml`, so a later release can change it
+/// for every node that did not set the key, which is how a default-off
+/// release turns QUIC off. A value given with `--transport-quic` or
+/// `FREENET_TRANSPORT_QUIC` is saved to `config.toml` like any other setting,
+/// so a node that ever ran with one keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuicMode {
-    /// No QUIC endpoint is built and no QUIC datagram is read. The default.
-    #[default]
+    /// No QUIC endpoint is built and no QUIC datagram is read. Set explicitly;
+    /// no platform defaults to it.
     Off,
     /// The node builds a QUIC endpoint on its UDP port and upgrades a UDP
     /// session to a QUIC path that carries only control frames: all
@@ -101,11 +117,29 @@ pub enum QuicMode {
     /// warning and runs with QUIC off.
     Shadow,
     /// Negotiates data on a path to a peer in the release's slice
-    /// (`upgrade::slice`). This release sends no data on any path, so it acts as
-    /// [`Self::Shadow`] on the wire apart from the caps bit. A node that sets it
-    /// early starts carrying data over QUIC once it runs a release that sends it.
-    /// That release's notes must say so.
+    /// (`upgrade::slice`, the release's ramp from `QUIC_DATA_RAMP_START`), and sends
+    /// its data on a path where both sides did. With no ramp start set it acts as
+    /// [`Self::Shadow`] on the wire. The default on every platform.
     Prefer,
+}
+
+/// The endpoint state a bind leaves: `Up` when it built the endpoint, and
+/// otherwise why not. An aborting build is refused before anything is bound
+/// (`QuicEndpoint::bind_checked`), so a failure there is the abort, not the
+/// socket.
+fn bound_state(unwinds: bool, built: bool) -> crate::transport::metrics::QuicEndpointState {
+    use crate::transport::metrics::QuicEndpointState;
+    match (built, unwinds) {
+        (true, _) => QuicEndpointState::Up,
+        (false, true) => QuicEndpointState::OffBind,
+        (false, false) => QuicEndpointState::OffAbort,
+    }
+}
+
+impl Default for QuicMode {
+    fn default() -> Self {
+        Self::default_mode()
+    }
 }
 
 impl QuicMode {
@@ -116,13 +150,26 @@ impl QuicMode {
     /// See [`QuicMode::Prefer`].
     pub const PREFER: &'static str = "prefer";
 
-    /// The mode for a configured `transport-quic` value. Unset is `Off`. An
-    /// unknown value is `Off` with a warning, never an error: a value a
-    /// later release added must not stop an older binary (a crash-loop
-    /// rollback reinstalls one) from starting.
+    /// What an unset `transport-quic` means: prefer, on every platform. It was
+    /// off where the crash-loop breaker could not trip (anything but Linux,
+    /// macOS and Windows), because it needed a boot identity there. Peers now
+    /// count short runs that panicked in QUIC code on every platform (#6259),
+    /// and a gateway with no boot identity does the same
+    /// (`breaker::decides_by_short_runs`), so no platform runs QUIC without a
+    /// breaker. Windows joined first, once its breaker was confirmed on a real
+    /// Windows machine (#6031). A node that must stay off sets
+    /// `transport-quic = "off"`.
+    pub const fn default_mode() -> Self {
+        Self::Prefer
+    }
+
+    /// The mode for a configured `transport-quic` value. Unset is
+    /// [`Self::default_mode`]. An unknown value is `Off` with a warning, never
+    /// an error: a value a later release added must not stop an older binary
+    /// (a crash-loop rollback reinstalls one) from starting.
     pub fn from_config_value(value: Option<&str>) -> Self {
         match value.map(|v| v.trim().to_ascii_lowercase()) {
-            None => Self::Off,
+            None => Self::default_mode(),
             Some(v) if v == Self::OFF => Self::Off,
             Some(v) if v == Self::SHADOW => Self::Shadow,
             Some(v) if v == Self::PREFER => Self::Prefer,
@@ -182,6 +229,9 @@ pub(crate) struct EndpointCore {
     sources: Arc<dyn QuicSources>,
     /// The transport settings of every connection (`config::transport_config`).
     transport: Arc<quinn::TransportConfig>,
+    /// The transport settings of a native client
+    /// (`config::native_client_transport_config`).
+    native_transport: Arc<quinn::TransportConfig>,
     /// The server settings every accepted connection starts from
     /// (`config::server_config`), with TLS that refuses every client: each
     /// accepted attempt replaces the TLS with one pinned to the client it
@@ -194,8 +244,20 @@ pub(crate) struct EndpointCore {
     /// The endpoint's health, handed to each connection (its watcher, and
     /// its closer, which does not count a close after an adapter panic).
     health: Arc<EndpointHealth>,
-    /// The QUIC transmits the egress cap holds (`socket::CapHolds`).
+    /// Empty hold records for the endpoint's cap; each connection gets a copy
+    /// of its own (`socket::CapHolds`, `socket::with_poller_holds`).
     cap_holds: Arc<socket::CapHolds>,
+    /// The node's buffer budget, from which each data path's windows are set
+    /// (`budget`).
+    buffer_budget: Arc<budget::QuicBudget>,
+    /// Admission of native joins from sources nobody named, set on a gateway
+    /// by [`QuicEndpoint::enable_gateway_admission`] (on for gateways since the
+    /// floor release: see [`admission::GATEWAY_NATIVE_ADMISSION`]).
+    admission: Arc<OnceLock<GatewayAdmission>>,
+    /// The node's QUIC path permits, which admitted joiners are charged
+    /// against ([`QuicEndpoint::attach_joiner_cap`]). Until it is set, no
+    /// joiner is admitted.
+    joiner_cap: Arc<OnceLock<QuicPathPermits>>,
     /// Test hooks that inject faults into quinn's drivers.
     #[cfg(any(test, feature = "testing"))]
     faults: Arc<socket::SocketFaults>,
@@ -234,6 +296,10 @@ struct ExpectedClients {
 
 struct ExpectedEntry {
     key: PeerKey,
+    /// The one ALPN an attempt from the address is accepted with: native
+    /// only for an address allowed by `QuicEndpoint::allow_native_peer`
+    /// (`native::endpoint`).
+    alpn: config::Alpn,
     permits: usize,
     holds: usize,
 }
@@ -249,14 +315,15 @@ impl ExpectedClients {
             .map(|entry| entry.key.clone())
     }
 
-    /// The key `addr` was allowed with and a hold on it, in one step, if a
-    /// permit for it is alive.
-    fn hold(self: &Arc<Self>, addr: SocketAddr) -> Option<(PeerKey, KeyHold)> {
+    /// The key and ALPN `addr` was allowed with and a hold on it, in one
+    /// step, if a permit for it is alive.
+    fn hold(self: &Arc<Self>, addr: SocketAddr) -> Option<(PeerKey, config::Alpn, KeyHold)> {
         let mut by_addr = self.by_addr.lock();
         let entry = by_addr.get_mut(&addr).filter(|entry| entry.permits > 0)?;
         entry.holds += 1;
         Some((
             entry.key.clone(),
+            entry.alpn,
             KeyHold {
                 expected: self.clone(),
                 addr,
@@ -324,10 +391,12 @@ pub(crate) enum QuicAllowError {
     /// The demux socket's allow-set is full.
     #[error("the QUIC allow-set is full")]
     AllowSetFull,
-    /// The address is already bound to another key: a permit for it, or an
-    /// attempt or connection authenticated against it, is alive. The earlier
-    /// key wins until all of those are gone, so an address cannot be moved to
-    /// a new key while anything for the old one is using it.
+    /// The address is already bound to another key, or to the same key for
+    /// the other kind of connection (an upgrade or a native one): a permit
+    /// for it, or an attempt or connection authenticated against it, is
+    /// alive. The earlier binding wins until all of those are gone, so an
+    /// address cannot be moved to a new key or kind while anything for the
+    /// old one is using it.
     #[error("the address is already allowed for another key")]
     KeyConflict,
     #[error(transparent)]
@@ -336,17 +405,37 @@ pub(crate) enum QuicAllowError {
 
 /// The demux socket's QUIC allow-set, without its socket type.
 trait QuicSources: Send + Sync {
+    /// Pass datagrams from sources not on the allow-set that can open a
+    /// connection to the endpoint ([`admission`]); whether it took effect.
+    fn enable_unknown_source_lane(&self) -> bool;
     fn allow(&self, addr: SocketAddr) -> Option<QuicSourcePermit>;
     fn allow_existing(&self, addr: SocketAddr) -> Option<QuicSourcePermit>;
+    /// [`Self::allow`] for an admitted native joiner: its datagrams share the
+    /// joiners' slots of the ingress queue until the mark is dropped.
+    fn allow_joiner(&self, addr: SocketAddr) -> Option<(QuicSourcePermit, QuicJoinerMark)>;
+    /// Send one datagram outside quinn, without waiting (a native punch).
+    fn try_send(&self, datagram: &[u8], to: SocketAddr) -> io::Result<usize>;
 }
 
 impl<S: Socket> QuicSources for DemuxSocket<S> {
+    fn enable_unknown_source_lane(&self) -> bool {
+        DemuxSocket::enable_unknown_source_lane(self)
+    }
+
     fn allow(&self, addr: SocketAddr) -> Option<QuicSourcePermit> {
         self.allow_quic_source(addr)
     }
 
     fn allow_existing(&self, addr: SocketAddr) -> Option<QuicSourcePermit> {
         self.allow_existing_quic_source(addr)
+    }
+
+    fn allow_joiner(&self, addr: SocketAddr) -> Option<(QuicSourcePermit, QuicJoinerMark)> {
+        self.allow_quic_joiner(addr)
+    }
+
+    fn try_send(&self, datagram: &[u8], to: SocketAddr) -> io::Result<usize> {
+        Socket::try_send_to(self, datagram, to)
     }
 }
 
@@ -399,7 +488,39 @@ fn require_unwinding(unwinds: bool) -> io::Result<()> {
 /// ([`require_unwinding`]).
 pub(crate) const UNWINDS: bool = cfg!(panic = "unwind");
 
+/// What building an endpoint does to its socket's QUIC ingress.
+#[derive(Clone, Copy)]
+enum Ingress {
+    /// Enable it; the build fails if it was already enabled.
+    Enable,
+    /// Replace the one a dead endpoint read ([`QuicEndpoint::rebuild`]).
+    Replace,
+}
+
+impl EndpointCore {
+    /// The node's buffer budget, which sets each data path's windows.
+    pub(crate) fn buffer_budget(&self) -> &Arc<budget::QuicBudget> {
+        &self.buffer_budget
+    }
+
+    /// Connection pollers this endpoint's socket built outside
+    /// `socket::with_poller_holds`: their cap holds go into a record nobody
+    /// reads. Expected 0 (freenet-quinn 0.11.13 builds one elsewhere only on a
+    /// rebind, which needs migration, which is off).
+    #[cfg(test)]
+    pub(crate) fn fallback_pollers(&self) -> u64 {
+        self.cap_holds.fallback_pollers()
+    }
+}
+
 impl QuicEndpoint {
+    /// Whether `other` is a handle on this same endpoint, not one built in
+    /// place of it (`rebuild`).
+    #[cfg(test)]
+    pub(crate) fn same_endpoint(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.owner, &other.owner)
+    }
+
     /// Build an endpoint over `socket`, which must be the socket the
     /// listener reads (it fills the QUIC ingress queue), bound at
     /// `local_addr`, authenticating as the holder of `keypair`.
@@ -448,6 +569,31 @@ impl QuicEndpoint {
         )
     }
 
+    /// Build an endpoint as [`Self::bind`] does, to replace one on the same
+    /// socket that died (`rebuild`): the socket's QUIC ingress is replaced
+    /// rather than enabled (`DemuxSocket::with_replaced_quic_ingress`), so
+    /// the new endpoint starts with an empty allow-set and nothing the dead
+    /// one queued. Fails, leaving the socket's QUIC ingress disabled, as
+    /// [`Self::bind`] fails; also if the socket never had an ingress.
+    pub(crate) fn rebuild<S: Socket, T: TimeSource>(
+        socket: Arc<DemuxSocket<S>>,
+        local_addr: SocketAddr,
+        time: T,
+        settings: &QuicSettings,
+        keypair: &TransportKeypair,
+    ) -> io::Result<Self> {
+        require_unwinding(UNWINDS)?;
+        Self::bind_on(
+            Ingress::Replace,
+            socket,
+            local_addr,
+            time,
+            settings,
+            keypair,
+            config::endpoint_config()?,
+        )
+    }
+
     /// Build the endpoint as [`Self::bind`] describes, for this build
     /// ([`UNWINDS`], through [`Self::bind_checked`]), or `None` with a WARN
     /// when it fails, so a node with QUIC on still starts, with QUIC off.
@@ -470,7 +616,10 @@ impl QuicEndpoint {
         settings: &QuicSettings,
         keypair: &TransportKeypair,
     ) -> Option<Self> {
-        match Self::bind_checked(unwinds, socket, local_addr, time, settings, keypair) {
+        let result = Self::bind_checked(unwinds, socket, local_addr, time, settings, keypair);
+        crate::transport::metrics::TRANSPORT_METRICS
+            .set_quic_endpoint_state(bound_state(unwinds, result.is_ok()));
+        match result {
             Ok(endpoint) => Some(endpoint),
             Err(error) => {
                 tracing::warn!(
@@ -493,6 +642,28 @@ impl QuicEndpoint {
         keypair: &TransportKeypair,
         endpoint_config: quinn::EndpointConfig,
     ) -> io::Result<Self> {
+        Self::bind_on(
+            Ingress::Enable,
+            socket,
+            local_addr,
+            time,
+            settings,
+            keypair,
+            endpoint_config,
+        )
+    }
+
+    /// [`Self::bind_with`], enabling the socket's QUIC ingress or replacing
+    /// it ([`Self::rebuild`]).
+    fn bind_on<S: Socket, T: TimeSource>(
+        ingress_mode: Ingress,
+        socket: Arc<DemuxSocket<S>>,
+        local_addr: SocketAddr,
+        time: T,
+        settings: &QuicSettings,
+        keypair: &TransportKeypair,
+        endpoint_config: quinn::EndpointConfig,
+    ) -> io::Result<Self> {
         let invalid = |error: &dyn std::fmt::Display| {
             io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
         };
@@ -500,6 +671,7 @@ impl QuicEndpoint {
         let refusing = identity.refusing_server_tls().map_err(|e| invalid(&e))?;
         let sources: Arc<dyn QuicSources> = socket.clone();
         let transport = Arc::new(config::transport_config(settings, &time));
+        let native_transport = Arc::new(config::native_client_transport_config(settings, &time));
         let clock = config::system_clock(time.clone());
         let server = Arc::new(config::server_config(
             Arc::new(refusing),
@@ -512,41 +684,54 @@ impl QuicEndpoint {
         let mut cap_holds = None;
         // If quinn refuses the socket after the ingress is enabled, the
         // ingress is disabled again, so the node is left as with QUIC off.
-        let endpoint = socket
-            .with_quic_ingress(|ingress| {
-                let quic_socket = Arc::new(socket::QuicSocket::new(
-                    socket.clone(),
-                    ingress,
-                    local_addr,
-                    health.clone(),
-                ));
-                cap_holds = Some(quic_socket.cap_holds());
-                #[cfg(any(test, feature = "testing"))]
-                {
-                    faults = Some(quic_socket.faults());
-                }
-                let runtime = Arc::new(runtime::QuicRuntime::new(time, health.clone()));
-                // The server configuration is set so quinn hands every
-                // Initial from an allowed source to `accept` (without one it
-                // answers with a stateless reset); its TLS refuses every
-                // client, and `accept` replaces it per attempt.
-                quinn::Endpoint::new_with_abstract_socket(
-                    endpoint_config,
-                    Some((*server).clone()),
-                    quic_socket,
-                    runtime,
-                )
-            })
-            .ok_or_else(|| {
+        let build = |ingress| {
+            let quic_socket = Arc::new(socket::QuicSocket::new(
+                socket.clone(),
+                ingress,
+                local_addr,
+                health.clone(),
+            ));
+            cap_holds = Some(quic_socket.cap_holds());
+            #[cfg(any(test, feature = "testing"))]
+            {
+                faults = Some(quic_socket.faults());
+            }
+            let runtime = Arc::new(runtime::QuicRuntime::new(time, health.clone()));
+            // The server configuration is set so quinn hands every
+            // Initial from an allowed source to `accept` (without one it
+            // answers with a stateless reset); its TLS refuses every
+            // client, and `accept` replaces it per attempt.
+            quinn::Endpoint::new_with_abstract_socket(
+                endpoint_config,
+                Some((*server).clone()),
+                quic_socket,
+                runtime,
+            )
+        };
+        let endpoint = match ingress_mode {
+            Ingress::Enable => socket.with_quic_ingress(build).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "the socket's QUIC ingress is already enabled",
                 )
-            })??;
+            }),
+            Ingress::Replace => socket.with_replaced_quic_ingress(build).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the socket has no QUIC ingress to replace",
+                )
+            }),
+        }??;
+        let buffer_budget = budget::QuicBudget::new(
+            config::quic_buffer_budget_for(settings.memory_limit) as u64,
+            settings.window_bytes(),
+            &super::TRANSPORT_METRICS.quic_data,
+        );
         tracing::info!(
             %local_addr,
-            window_bytes = settings.window_bytes(),
-            "QUIC endpoint built; its paths carry control frames only, application traffic stays on UDP"
+            floor_window_bytes = settings.window_bytes(),
+            buffer_budget_bytes = buffer_budget.total(),
+            "QUIC endpoint built; a data path's windows grow from the floor within the buffer budget"
         );
         Ok(Self {
             owner: Arc::new(EndpointOwner {
@@ -558,18 +743,60 @@ impl QuicEndpoint {
                 endpoint,
                 sources,
                 transport,
+                native_transport,
                 server,
                 identity,
                 expected_clients: Arc::new(ExpectedClients::default()),
                 health: health.clone(),
                 // Set by the closure, which ran: `endpoint` is built.
                 cap_holds: cap_holds.expect("the QUIC socket's cap holds"),
+                buffer_budget,
+                admission: Arc::default(),
+                joiner_cap: Arc::default(),
                 #[cfg(any(test, feature = "testing"))]
                 faults: faults.unwrap_or_default(),
                 #[cfg(any(test, feature = "testing"))]
                 clock: std::any::type_name::<T>(),
             },
         })
+    }
+
+    /// Admit native joins from sources nobody named ([`admission`]): the
+    /// demux passes their possible Initials to this endpoint, and the accept
+    /// loop decides each attempt on `time`. Only a gateway, and only when
+    /// [`admission::enabled_at`] says so; tests call it directly. Builds the
+    /// joiners' server configuration once ([`QuicIdentity::server_tls_proven`],
+    /// stateless, so one serves every join). Whether it took effect (once per
+    /// endpoint; not if that configuration cannot be built).
+    pub(crate) fn enable_gateway_admission<T: TimeSource>(&self, time: T) -> bool {
+        let tls = match self.identity.server_tls_proven() {
+            Ok(tls) => tls,
+            Err(error) => {
+                tracing::warn!(%error, "Could not build the TLS configuration for native joins; admission stays off");
+                return false;
+            }
+        };
+        let mut config = (*self.server).clone();
+        config.crypto = Arc::new(tls);
+        let gate = GatewayAdmission {
+            decisions: admission::Admission::new(move || time.now_nanos()),
+            config: Arc::new(config),
+        };
+        self.admission.set(gate).is_ok() && self.sources.enable_unknown_source_lane()
+    }
+
+    /// Charge admitted native joiners against `permits`, the node's QUIC
+    /// path permits (the connection cap): each joiner takes a handshake-phase
+    /// charge from its admission until it is promoted or released. Set once
+    /// by the hub that owns the permits; until then every joiner is ignored
+    /// (counted `joiner_cap_full`). Whether it took effect.
+    pub(crate) fn attach_joiner_cap(&self, permits: QuicPathPermits) -> bool {
+        self.joiner_cap.set(permits).is_ok()
+    }
+
+    /// Whether [`Self::enable_gateway_admission`] took effect.
+    pub(crate) fn gateway_admission_enabled(&self) -> bool {
+        self.admission.get().is_some()
     }
 
     /// Whether this endpoint is alive: `Up` until its driver dies, then
@@ -583,6 +810,15 @@ impl QuicEndpoint {
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn fail_driver(&self) {
         self.faults.fail_receive();
+    }
+
+    /// Panic in the socket adapter at the endpoint's next receive, caught as
+    /// any adapter panic is: the endpoint goes `Down` with the node still
+    /// running. Only the real binary built with `testing` calls it
+    /// (`connection_handler::fail_endpoint_from_env`).
+    #[cfg(feature = "testing")]
+    pub(crate) fn panic_adapter(&self) {
+        self.faults.panic_receive();
     }
 
     /// The hooks that inject faults into quinn's drivers (tests).
@@ -613,8 +849,10 @@ impl QuicEndpoint {
     /// reads any end of a registered task as a node failure and an
     /// endpoint's end must not stop the node. Endpoint death is reported by
     /// the driver's watcher ([`Self::availability`]), not by this task. A
-    /// panic here is still a node failure, as for every monitored task; a
-    /// quinn panic is not contained (see `liveness`).
+    /// panic here is still a node failure, as for every monitored task,
+    /// including one from quinn's poisoned endpoint lock; the loop checks the
+    /// availability before every poll of quinn's `accept` so that a driver
+    /// panic, which turns it `Down`, stops the loop instead (see `liveness`).
     ///
     /// The registrar is a [`LateRegistrar`] because in `run_node` the
     /// monitor starts waiting before the event listener opens the transport,
@@ -631,10 +869,25 @@ impl QuicEndpoint {
     /// consumers. A second call logs a WARN, starts nothing and returns
     /// `false`.
     #[must_use = "false means no accept loop was started"]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn spawn_accept_loop(
         &self,
         registrar: &LateRegistrar,
-        attempts: mpsc::Sender<QuicIncoming>,
+        attempts: mpsc::Sender<EndpointAttempt>,
+    ) -> bool {
+        self.spawn_accept_loop_with(
+            &mut |name, handle| registrar.register(name, handle),
+            attempts,
+        )
+    }
+
+    /// [`Self::spawn_accept_loop`], handing the loop's task to `register`:
+    /// the node's monitor for the first endpoint, the rebuild loop for one
+    /// built in place of a dead one (`rebuild`).
+    pub(crate) fn spawn_accept_loop_with(
+        &self,
+        register: &mut dyn FnMut(&'static str, tokio::task::JoinHandle<()>),
+        attempts: mpsc::Sender<EndpointAttempt>,
     ) -> bool {
         if self
             .owner
@@ -651,9 +904,17 @@ impl QuicEndpoint {
         let full = self.owner.accept_queue_full.clone();
         let handle = GlobalExecutor::spawn(async move {
             loop {
+                // `biased`, availability first: once the endpoint is not Up,
+                // quinn's `accept` is never polled again. After a panic in
+                // quinn's endpoint driver its state lock is poisoned and
+                // `Accept::poll` unwraps it, and `EndpointDriver::drop` wakes
+                // this very future during that unwind (see `liveness`). Nothing can
+                // starve: the first arm ends the loop, so no per-iteration cap is
+                // needed, and dropping `accept_attempt()` is cancel-safe.
                 let incoming = tokio::select! {
-                    incoming = core.accept() => incoming,
+                    biased;
                     _ = availability.not_up() => None,
+                    incoming = core.accept_attempt() => incoming,
                 };
                 let Some(incoming) = incoming else { break };
                 match attempts.try_send(incoming) {
@@ -662,18 +923,18 @@ impl QuicEndpoint {
                         let count = full.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         if count == 1 || count % 1024 == 0 {
                             tracing::warn!(
-                                remote = %incoming.incoming.remote_address(),
+                                remote = %incoming.source(),
                                 accept_queue_full = count,
                                 "QUIC accept queue full; ignoring the attempt"
                             );
                         }
-                        incoming.incoming.ignore();
+                        incoming.ignore();
                     }
                     Err(mpsc::error::TrySendError::Closed(incoming)) => {
                         tracing::warn!(
                             "QUIC accept loop: the attempt consumer is gone; no longer accepting"
                         );
-                        incoming.incoming.ignore();
+                        incoming.ignore();
                         break;
                     }
                 }
@@ -683,7 +944,7 @@ impl QuicEndpoint {
             drop(core);
             std::future::pending::<()>().await;
         });
-        registrar.register("quic_accept_loop", handle);
+        register("quic_accept_loop", handle);
         true
     }
 
@@ -726,6 +987,17 @@ impl QuicEndpoint {
         addr: SocketAddr,
         expected: &TransportPublicKey,
     ) -> Result<QuicPeerPermit, QuicAllowError> {
+        self.allow_peer_for(addr, expected, config::Alpn::Upgrade)
+    }
+
+    /// [`Self::allow_peer`] with the one ALPN an attempt from `addr` is
+    /// accepted with (`native::endpoint` allows a native peer through it).
+    fn allow_peer_for(
+        &self,
+        addr: SocketAddr,
+        expected: &TransportPublicKey,
+        alpn: config::Alpn,
+    ) -> Result<QuicPeerPermit, QuicAllowError> {
         let key = PeerKey::of(expected)?;
         let source = self
             .sources
@@ -737,13 +1009,14 @@ impl QuicEndpoint {
         {
             let mut by_addr = self.expected_clients.by_addr.lock();
             match by_addr.get_mut(&addr) {
-                Some(entry) if entry.key == key => entry.permits += 1,
+                Some(entry) if entry.key == key && entry.alpn == alpn => entry.permits += 1,
                 Some(_) => return Err(QuicAllowError::KeyConflict),
                 None => {
                     by_addr.insert(
                         addr,
                         ExpectedEntry {
                             key,
+                            alpn,
                             permits: 1,
                             holds: 0,
                         },
@@ -839,9 +1112,11 @@ impl QuicEndpoint {
             .sources
             .allow(addr)
             .ok_or(QuicConnectError::AllowSetFull)?;
-        let connecting = self
-            .endpoint
-            .connect_with(config, addr, config::SERVER_NAME)?;
+        let holds = Arc::new(self.cap_holds.like());
+        let connecting = socket::with_poller_holds(&holds, || {
+            self.endpoint
+                .connect_with(config, addr, config::SERVER_NAME)
+        })?;
         let connection = connecting.await?;
         Ok(QuicConnection::new(
             connection,
@@ -849,7 +1124,7 @@ impl QuicEndpoint {
             None,
             peer,
             self.health.clone(),
-            self.cap_holds.clone(),
+            holds,
         ))
     }
 }
@@ -867,21 +1142,48 @@ impl EndpointCore {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn accept(&self) -> Option<QuicIncoming> {
         loop {
+            match self.accept_attempt().await? {
+                EndpointAttempt::Allowed(incoming) => return Some(incoming),
+                // Only an endpoint with gateway admission makes joiners, and
+                // only the accept loop reads those.
+                EndpointAttempt::Joiner(joiner) => joiner.ignore(),
+            }
+        }
+    }
+
+    /// The next attempt: from an allowed source as [`Self::accept`] gives
+    /// it, or, with gateway admission on, an admitted joiner from a source
+    /// nobody named ([`admission`]). The admission decision runs here,
+    /// synchronously: an attempt without a Retry token gets a Retry, one over
+    /// a limit is ignored, and an admitted one is accepted with the proven-key
+    /// verifier and its address put on the allow-set. `None` once the
+    /// endpoint is closed.
+    pub(crate) async fn accept_attempt(&self) -> Option<EndpointAttempt> {
+        loop {
             let incoming = self.endpoint.accept().await?;
             let remote = incoming.remote_address();
             // One step under the allow-set entry's lock, so a permit dropped
             // concurrently is not brought back.
             let Some(permit) = self.sources.allow_existing(remote) else {
-                tracing::debug!(%remote, "Ignoring a QUIC connection attempt from a source not allowed");
-                incoming.ignore();
+                match self.admission.get() {
+                    Some(admission) => {
+                        if let Some(joiner) = self.admit(admission, incoming) {
+                            return Some(EndpointAttempt::Joiner(joiner));
+                        }
+                    }
+                    None => {
+                        tracing::debug!(%remote, "Ignoring a QUIC connection attempt from a source not allowed");
+                        incoming.ignore();
+                    }
+                }
                 continue;
             };
-            let Some((expected, hold)) = self.expected_clients.hold(permit.addr()) else {
+            let Some((expected, alpn, hold)) = self.expected_clients.hold(permit.addr()) else {
                 tracing::debug!(%remote, "Ignoring a QUIC connection attempt from a source with no expected key");
                 incoming.ignore();
                 continue;
             };
-            let tls = match self.identity.server_tls(&expected) {
+            let tls = match self.identity.server_tls_for(&expected, alpn) {
                 Ok(tls) => tls,
                 Err(error) => {
                     tracing::warn!(%remote, %error, "Could not build the TLS configuration for a QUIC connection attempt");
@@ -891,16 +1193,228 @@ impl EndpointCore {
             };
             let mut config = (*self.server).clone();
             config.crypto = Arc::new(tls);
-            return Some(QuicIncoming {
+            return Some(EndpointAttempt::Allowed(QuicIncoming {
                 health: self.health.clone(),
                 incoming,
                 permit,
                 config: Arc::new(config),
                 peer: expected,
+                alpn,
                 hold,
-                cap_holds: self.cap_holds.clone(),
-            });
+                cap_holds: Arc::new(self.cap_holds.like()),
+            }));
         }
+    }
+
+    /// Decide an attempt from a source nobody named, in order: Retry, the
+    /// per-address and global limits, the allow-set, the TLS configuration.
+    /// Every outcome is counted; `Some` only for an admitted joiner.
+    fn admit(&self, gate: &GatewayAdmission, incoming: quinn::Incoming) -> Option<JoinerIncoming> {
+        use crate::transport::metrics::GatewayAdmission as Outcome;
+        let remote = incoming.remote_address();
+        let ticket = match gate
+            .decisions
+            .decide(remote, incoming.remote_address_validated())
+        {
+            Ok(ticket) => ticket,
+            Err(refusal @ admission::Refusal::Retry) => {
+                super::TRANSPORT_METRICS.record_gateway_admission(refusal.outcome());
+                if let Err(refused) = incoming.retry() {
+                    // quinn refuses only an attempt that carries a token,
+                    // which reads as validated.
+                    refused.into_incoming().ignore();
+                }
+                return None;
+            }
+            Err(
+                refusal @ (admission::Refusal::ThrottledAddress
+                | admission::Refusal::ThrottledGlobal),
+            ) => {
+                super::TRANSPORT_METRICS.record_gateway_admission(refusal.outcome());
+                incoming.ignore();
+                return None;
+            }
+        };
+        super::TRANSPORT_METRICS.record_gateway_admission(Outcome::Admitted);
+        // Item 5: the joiner counts against the connection cap from here,
+        // at the handshake-phase charge. With no room (or no cap attached
+        // yet) the attempt is ignored and the admission given back (the
+        // ticket drops). The charge is released by dropping it: the
+        // handshake failing, the join window passing and the connection
+        // closing all end the future that holds it, and promotion hands it
+        // back as a path permit.
+        let Some(charge) = self
+            .joiner_cap
+            .get()
+            .and_then(QuicPathPermits::try_acquire_joiner)
+        else {
+            super::TRANSPORT_METRICS.record_gateway_admission(Outcome::JoinerCapFull);
+            incoming.ignore();
+            return None;
+        };
+        // The handshake's later datagrams are shorter than an Initial and
+        // take the established path, so the address goes on the allow-set
+        // now, held by the connection, and marked as a joiner so that all
+        // joiners share one bounded part of the ingress queue. A full set
+        // gives the admission and the charge back (both drop).
+        let Some((permit, mark)) = self.sources.allow_joiner(remote) else {
+            super::TRANSPORT_METRICS.record_gateway_admission(Outcome::AllowSetFull);
+            incoming.ignore();
+            return None;
+        };
+        Some(JoinerIncoming {
+            incoming,
+            permit,
+            charge: JoinerCharge { cap: charge, mark },
+            queued_at: None,
+            config: gate.config.clone(),
+            ticket,
+            health: self.health.clone(),
+            cap_holds: Arc::new(self.cap_holds.like()),
+        })
+    }
+}
+
+/// An endpoint's admission of native joins: the decisions, and the one
+/// server configuration every join is accepted with.
+struct GatewayAdmission {
+    decisions: Arc<admission::Admission>,
+    config: Arc<quinn::ServerConfig>,
+}
+
+/// What [`EndpointCore::accept_attempt`] gives.
+pub(crate) enum EndpointAttempt {
+    /// From an allowed source, with the key it was allowed with.
+    Allowed(QuicIncoming),
+    /// An admitted joiner from a source nobody named ([`admission`]).
+    Joiner(JoinerIncoming),
+}
+
+impl EndpointAttempt {
+    /// Drop the attempt without answering it.
+    pub(crate) fn ignore(self) {
+        match self {
+            Self::Allowed(incoming) => incoming.ignore(),
+            Self::Joiner(joiner) => joiner.ignore(),
+        }
+    }
+
+    /// The address the attempt came from (normalized).
+    pub(crate) fn source(&self) -> SocketAddr {
+        match self {
+            Self::Allowed(incoming) => incoming.source(),
+            Self::Joiner(joiner) => joiner.source(),
+        }
+    }
+}
+
+/// An admitted native join from a source nobody named: accepted with the
+/// proven-key verifier, offering the native ALPN only, its address on the
+/// allow-set while the attempt and then its connection live.
+pub(crate) struct JoinerIncoming {
+    incoming: quinn::Incoming,
+    permit: QuicSourcePermit,
+    /// What the joiner holds until it is promoted or released.
+    charge: JoinerCharge,
+    /// When the hub queued it for its join, nanoseconds on the hub's clock
+    /// ([`Self::stamp`]); the join window counts from here.
+    queued_at: Option<u64>,
+    config: Arc<quinn::ServerConfig>,
+    /// Given back if the attempt is dropped before its handshake starts.
+    ticket: admission::AdmissionTicket,
+    health: Arc<EndpointHealth>,
+    cap_holds: Arc<socket::CapHolds>,
+}
+
+/// What an admitted, unpromoted native joiner holds, from its admission until
+/// it is promoted or released: its charge against the node's connection cap
+/// at the handshake-phase rate, and its mark as a joiner in the ingress
+/// queue's accounting (`demux::QUIC_INGRESS_JOINER_DATAGRAMS`). Dropping it
+/// releases both: that is the handshake failing, the join window passing
+/// (the future holding it is dropped) and the connection closing.
+/// [`Self::promote`] re-charges at the full rate instead.
+#[must_use = "dropping the charge releases the joiner"]
+pub(crate) struct JoinerCharge {
+    cap: QuicJoinerPermit,
+    mark: QuicJoinerMark,
+}
+
+impl JoinerCharge {
+    /// The joiner becomes a normal connection: charged as a data path at the
+    /// full rate and counted as an established source from now on. If the
+    /// cap has no room for the full charge the joiner stays as it was.
+    pub(crate) fn promote(self) -> Result<QuicPathPermit, Self> {
+        match self.cap.promote() {
+            Ok(path) => Ok(path),
+            Err(cap) => Err(Self {
+                cap,
+                mark: self.mark,
+            }),
+        }
+    }
+}
+
+/// Why an admitted join did not give a connection.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JoinerError {
+    /// The handshake failed.
+    #[error("the handshake failed: {0}")]
+    Handshake(#[from] quinn::ConnectionError),
+    /// The handshake finished without a proven client key on the
+    /// connection (cannot happen with the proven-key verifier, which fails
+    /// the handshake instead).
+    #[error("the handshake gave no proven client key")]
+    Unproven,
+}
+
+impl JoinerIncoming {
+    /// Drop the attempt without answering it; its admission is given back.
+    pub(crate) fn ignore(self) {
+        self.incoming.ignore();
+    }
+
+    /// The address the attempt came from (normalized).
+    pub(crate) fn source(&self) -> SocketAddr {
+        self.permit.addr()
+    }
+
+    /// Record when the join was queued, on the clock `establish_gateway_join` runs on,
+    /// so time spent waiting for a free join slot comes out of the join
+    /// window instead of extending the joiner's charge.
+    pub(crate) fn stamp(&mut self, now_nanos: u64) {
+        self.queued_at = Some(now_nanos);
+    }
+
+    /// When the join was queued ([`Self::stamp`]).
+    pub(crate) fn queued_at(&self) -> Option<u64> {
+        self.queued_at
+    }
+
+    /// Complete the handshake; the connection is bound to the key the client
+    /// proved. The admission is used from here on, whatever the handshake
+    /// does. On failure the permit and the joiner's charge are dropped with
+    /// it. The charge comes back with the connection, to be held until the
+    /// join ends or is promoted.
+    pub(crate) async fn establish(self) -> Result<(QuicConnection, JoinerCharge), JoinerError> {
+        self.ticket.keep();
+        let connecting =
+            socket::with_poller_holds(&self.cap_holds, || self.incoming.accept_with(self.config))?;
+        let connection = connecting.await?;
+        let Some(peer) = identity::proven_client_key(&connection) else {
+            connection.close(0u32.into(), b"");
+            return Err(JoinerError::Unproven);
+        };
+        Ok((
+            QuicConnection::new(
+                connection,
+                self.permit,
+                None,
+                peer,
+                self.health,
+                self.cap_holds,
+            ),
+            self.charge,
+        ))
     }
 }
 
@@ -916,9 +1430,11 @@ pub(crate) struct QuicIncoming {
     config: Arc<quinn::ServerConfig>,
     /// That key, which the handshake must prove.
     peer: PeerKey,
+    /// The one ALPN the attempt is accepted with.
+    alpn: config::Alpn,
     /// Keeps the address bound to `peer` while the attempt lives.
     hold: KeyHold,
-    /// The endpoint's record of cap-held transmits.
+    /// The connection's own record of cap-held transmits, given to its poller.
     cap_holds: Arc<socket::CapHolds>,
 }
 
@@ -926,6 +1442,12 @@ impl QuicIncoming {
     /// The address the attempt came from, normalized as the allow-set does.
     pub(crate) fn source(&self) -> SocketAddr {
         self.permit.addr()
+    }
+
+    /// Whether the attempt is for a native connection: its address was
+    /// allowed by `QuicEndpoint::allow_native_peer` (`native::endpoint`).
+    pub(crate) fn is_native(&self) -> bool {
+        self.alpn == config::Alpn::Native
     }
 
     /// Drop the attempt without answering it: the client retransmits its
@@ -963,7 +1485,7 @@ impl QuicIncoming {
     /// handshake (write readiness or send) ends the driver with an error,
     /// which skips quinn's own terminate. The handshake still ends: dropping
     /// the driver drops the second-to-last reference to the connection, and
-    /// quinn's `ConnectionRef::drop` (quinn 0.11.12, `connection.rs:946`)
+    /// quinn's `ConnectionRef::drop` (freenet-quinn 0.11.13, `connection.rs:1032`)
     /// then closes it implicitly, so this returns `LocallyClosed` (read as
     /// `EndpointDown` through `QuicEndpoint::error_kind`) and the permit
     /// goes with it. A panic anywhere else in the adapter (another
@@ -974,7 +1496,9 @@ impl QuicIncoming {
     /// `a_*_panic_during_connect_ends_the_handshake` tests.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn establish(self) -> Result<QuicConnection, quinn::ConnectionError> {
-        let connection = self.incoming.accept_with(self.config)?.await?;
+        let connecting =
+            socket::with_poller_holds(&self.cap_holds, || self.incoming.accept_with(self.config))?;
+        let connection = connecting.await?;
         Ok(QuicConnection::new(
             connection,
             self.permit,
@@ -996,7 +1520,8 @@ pub(crate) struct QuicConnection {
     closer: QuicCloser,
     /// The key the peer proved in the handshake.
     peer: PeerKey,
-    /// The endpoint's record of cap-held transmits, for the path's watch.
+    /// This connection's record of cap-held transmits, for the path's watch,
+    /// stall count and send gaps.
     cap_holds: Arc<socket::CapHolds>,
 }
 
@@ -1101,7 +1626,7 @@ impl QuicConnection {
         self.closer.close(code);
     }
 
-    /// The endpoint's record of the QUIC transmits its egress cap holds.
+    /// This connection's record of the QUIC transmits the egress cap holds.
     pub(crate) fn cap_holds(&self) -> Arc<socket::CapHolds> {
         self.cap_holds.clone()
     }
@@ -1115,7 +1640,35 @@ impl QuicConnection {
 
 impl Drop for QuicConnection {
     fn drop(&mut self) {
+        // #6184: after a panic in a quinn driver is reported, the
+        // connection's watcher closes it (see `new`), and its state lock may
+        // be poisoned. During an unwind `close_inner` moves the close to a
+        // task.
+        if self.closer.quinn_may_be_poisoned() {
+            return;
+        }
         self.closer.close(QuicCloseCode::NodeDroppedPeer);
+    }
+}
+
+/// Why this node closed a connection, if it said ([`QuicCloser::close_for`]),
+/// readable without holding the connection.
+#[derive(Clone, Default)]
+pub(crate) struct CloseRecord(Arc<std::sync::OnceLock<crate::transport::boundary::QuicPathEnd>>);
+
+impl CloseRecord {
+    /// A record of a close for `end`. Tests only.
+    #[cfg(test)]
+    pub(crate) fn of(end: crate::transport::boundary::QuicPathEnd) -> Self {
+        let record = Self::default();
+        let _first = record.0.set(end);
+        record
+    }
+
+    /// Why this node closed the connection, if it closed it with
+    /// [`QuicCloser::close_for`].
+    pub(crate) fn get(&self) -> Option<crate::transport::boundary::QuicPathEnd> {
+        self.0.get().copied()
     }
 }
 
@@ -1130,14 +1683,35 @@ pub(crate) struct QuicCloser {
     /// The endpoint's health: a close is counted only while it can still
     /// be sent ([`EndpointHealth::closes_can_be_sent`]).
     health: Arc<EndpointHealth>,
+    /// The code of the close this closer sent, if it sent one.
+    closed_with: Arc<std::sync::OnceLock<QuicCloseCode>>,
+    /// Why this node closed, when the caller said (`close_for`). Set before
+    /// the close is sent, so whoever sees the connection end sees it.
+    closed_for: Arc<std::sync::OnceLock<crate::transport::boundary::QuicPathEnd>>,
 }
 
 impl QuicCloser {
+    /// Whether a panic in a quinn driver of this connection's endpoint was
+    /// reported (`EndpointHealth::quinn_panicked`, which also sets the
+    /// adapter-panic flag read here; after a socket-adapter panic this is
+    /// `true` too). The panic may have poisoned this connection's state
+    /// lock, which most quinn calls unwrap (#6184).
+    pub(crate) fn quinn_may_be_poisoned(&self) -> bool {
+        self.health.has_adapter_panicked()
+    }
+
+    /// The connection's smoothed round trip, as quinn estimates it.
+    pub(crate) fn rtt(&self) -> std::time::Duration {
+        self.connection.rtt()
+    }
+
     fn new(connection: quinn::Connection, health: Arc<EndpointHealth>) -> Self {
         Self {
             connection,
             closing: Arc::default(),
             health,
+            closed_with: Arc::default(),
+            closed_for: Arc::default(),
         }
     }
 
@@ -1156,18 +1730,99 @@ impl QuicCloser {
     /// one). That covers the
     /// close the connection's watcher makes on Down, and a close after a
     /// panic that left the endpoint Released.
+    ///
+    /// During an unwind the close is sent from a task (`close_inner`), and
+    /// `true` means only that this call took it.
     pub(crate) fn close(&self, code: QuicCloseCode) -> bool {
+        self.close_with_reason(code, code.reason())
+    }
+
+    /// [`Self::close`] with `reason` in place of the code's own text: the
+    /// native Hello exchange closes with `VERSION_INCOMPATIBLE` and this
+    /// node's 8 version bytes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn close_with_reason(&self, code: QuicCloseCode, reason: &[u8]) -> bool {
+        self.close_inner(code, reason, None)
+    }
+
+    /// [`Self::close`], recording `cause` as why this node closed
+    /// ([`Self::closed_for`]) if this call closes the connection.
+    pub(crate) fn close_for(
+        &self,
+        code: QuicCloseCode,
+        cause: crate::transport::boundary::QuicPathEnd,
+    ) -> bool {
+        self.close_inner(code, code.reason(), Some(cause))
+    }
+
+    fn close_inner(
+        &self,
+        code: QuicCloseCode,
+        reason: &[u8],
+        cause: Option<crate::transport::boundary::QuicPathEnd>,
+    ) -> bool {
         if self.closing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             return false;
         }
+        // #6184: `close_reason` and `close` unwrap the connection's state
+        // lock, which a panic in a quinn driver may have poisoned. During an
+        // unwind (a `Drop` that tears a path down, such as a session's
+        // `EndOnExit`) a second panic would abort the process, so the close
+        // runs in a task of its own, where a panic ends only that task. Not
+        // skipped on `quinn_may_be_poisoned`: that flag is endpoint-wide, and
+        // the watcher's close of every sound connection goes through here.
+        // With no runtime the node is stopping, and nothing is closed.
+        if std::thread::panicking() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let (closer, reason) = (self.clone(), reason.to_vec());
+                // Intentionally detached and unmonitored: short-lived, and a
+                // panic in it ends only this task.
+                drop(GlobalExecutor::spawn(async move {
+                    closer.send_close(code, &reason, cause);
+                }));
+            }
+            return true;
+        }
+        self.send_close(code, reason, cause)
+    }
+
+    /// The part of [`Self::close_inner`] that calls quinn, once this closer
+    /// has taken the close.
+    fn send_close(
+        &self,
+        code: QuicCloseCode,
+        reason: &[u8],
+        cause: Option<crate::transport::boundary::QuicPathEnd>,
+    ) -> bool {
         if self.connection.close_reason().is_some() {
             return false;
+        }
+        if let Some(cause) = cause {
+            let _first = self.closed_for.set(cause);
         }
         if self.health.closes_can_be_sent() {
             TRANSPORT_METRICS.record_quic_close_sent(code, self.connection.remote_address());
         }
-        self.connection.close(code.code().into(), code.reason());
+        self.connection.close(code.code().into(), reason);
+        let _first = self.closed_with.set(code);
         true
+    }
+
+    /// The code of the close this node sent on the connection, if it sent one.
+    pub(crate) fn closed_with(&self) -> Option<QuicCloseCode> {
+        self.closed_with.get().copied()
+    }
+
+    /// Why this node closed the connection, if it closed it with
+    /// [`Self::close_for`].
+    pub(crate) fn closed_for(&self) -> Option<crate::transport::boundary::QuicPathEnd> {
+        self.closed_for.get().copied()
+    }
+
+    /// A handle on [`Self::closed_for`] that does not hold the connection,
+    /// for whoever must read why it was closed after letting it go.
+    pub(crate) fn close_record(&self) -> CloseRecord {
+        CloseRecord(Arc::clone(&self.closed_for))
     }
 
     /// Whether the connection is still open (quinn has no close reason).

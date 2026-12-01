@@ -18,16 +18,152 @@ use futures::{
     future::BoxFuture,
     stream::{FuturesUnordered, StreamExt},
 };
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
 use recv_errors::{RecvErrorAction, RecvErrorLog, RecvErrorPause, RecvErrorTracker};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
-    task_local,
 };
 use tracing::{Instrument, span};
 use version_cmp::PROTOC_VERSION;
+pub(crate) use version_cmp::{OWN_FLOOR, OWN_VERSION};
+
+/// The UDP handshake's version rules, for the `Hello` of a native QUIC
+/// connection (#5940, design 2.1), so both paths read a peer's version the
+/// same way.
+pub(crate) mod native_version {
+    use super::version_cmp::{
+        PROTOC_VERSION, is_compatible, parse_version_bytes, remote_requires_newer_than_us,
+    };
+
+    /// This build's 8 version bytes, as the UDP handshake sends them.
+    pub(crate) const OWN: [u8; 8] = PROTOC_VERSION;
+
+    /// Check a peer's version bytes as the UDP handshake checks an intro's:
+    /// the version is reported (`report_peer_version`) either way, and a peer
+    /// whose floor is above this build asks for an urgent update
+    /// ([`needs_urgent_update`]). `Err` names why the two cannot talk.
+    pub(crate) fn check(remote: &[u8; 8]) -> Result<(u8, u8, u16), String> {
+        check_then(remote, crate::transport::signal_urgent_update)
+    }
+
+    /// [`check`] with the urgent-update signal as `urgent`, so a test can see
+    /// it fire without latching the process-wide flag.
+    fn check_then(remote: &[u8; 8], urgent: impl FnOnce()) -> Result<(u8, u8, u16), String> {
+        match is_compatible(&OWN, remote) {
+            Ok(info) => {
+                crate::transport::report_peer_version(info.version);
+                Ok(info.version)
+            }
+            Err(reason) => {
+                crate::transport::report_peer_version(parse_version_bytes(remote).version);
+                if needs_urgent_update(remote) {
+                    urgent();
+                }
+                Err(reason)
+            }
+        }
+    }
+
+    /// Whether a peer's version bytes say this build must update: the peer's
+    /// floor is above this build.
+    pub(crate) fn needs_urgent_update(remote: &[u8; 8]) -> bool {
+        remote_requires_newer_than_us(&OWN, remote)
+    }
+
+    /// A peer closed with `VERSION_INCOMPATIBLE`, its version bytes as the
+    /// reason; sets the version-mismatch signal when
+    /// [`rejection_signals_mismatch`] says so.
+    pub(crate) fn rejected_by(peer_version: &[u8], peer_is_gateway: bool) {
+        rejected_by_then(
+            peer_version,
+            peer_is_gateway,
+            crate::transport::signal_version_mismatch,
+        );
+    }
+
+    /// [`rejected_by`] with the mismatch signal as `mismatch`, so a test can
+    /// see it fire without latching the process-wide flag.
+    fn rejected_by_then(peer_version: &[u8], peer_is_gateway: bool, mismatch: impl FnOnce()) {
+        if rejection_signals_mismatch(peer_version, peer_is_gateway) {
+            mismatch();
+        }
+    }
+
+    /// As for a gateway's version-mismatch ack on UDP, only a gateway's
+    /// rejection counts, only when its floor is above this build, and only
+    /// with a reason of exactly 8 bytes.
+    pub(crate) fn rejection_signals_mismatch(peer_version: &[u8], peer_is_gateway: bool) -> bool {
+        let Ok(bytes) = <[u8; 8]>::try_from(peer_version) else {
+            return false;
+        };
+        peer_is_gateway && remote_requires_newer_than_us(&OWN, &bytes)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::version_cmp::OWN_VERSION;
+        use super::*;
+
+        /// Version bytes in format 1 for this build's major.minor, with
+        /// `patch` and a floor of `floor`.
+        fn same_series(patch: u16, floor: u16) -> [u8; 8] {
+            let (major, minor, _) = OWN_VERSION;
+            let [p_hi, p_lo] = patch.to_be_bytes();
+            let [f_hi, f_lo] = floor.to_be_bytes();
+            [0xFF, major, minor, p_hi, p_lo, f_hi, f_lo, 1]
+        }
+
+        /// A peer whose floor is above this build.
+        fn requires_newer() -> [u8; 8] {
+            let own = OWN_VERSION.2;
+            let newer = same_series(own + 2, own + 1);
+            assert!(remote_requires_newer_than_us(&OWN, &newer), "premise");
+            newer
+        }
+
+        /// Only a gateway's rejection whose floor is above this build sets
+        /// the mismatch signal; an ordinary peer's, a gateway at this build's
+        /// version, and a reason that is not 8 bytes do not.
+        #[test]
+        fn only_a_gateway_requiring_a_newer_build_signals_a_mismatch() {
+            let newer = requires_newer();
+            assert!(rejection_signals_mismatch(&newer, true));
+            assert!(!rejection_signals_mismatch(&newer, false));
+            assert!(!rejection_signals_mismatch(&OWN, true));
+            assert!(!rejection_signals_mismatch(&newer[..7], true));
+            let mut long = newer.to_vec();
+            long.push(0);
+            assert!(!rejection_signals_mismatch(&long, true));
+            // And the signal is really sent, and only then; through a counter,
+            // so no process-wide flag is latched for other tests.
+            for (version, gateway, expected) in [
+                (&newer[..], true, 1),
+                (&newer[..], false, 0),
+                (&OWN[..], true, 0),
+            ] {
+                let mut fired = 0;
+                rejected_by_then(version, gateway, || fired += 1);
+                assert_eq!(fired, expected, "gateway {gateway}");
+            }
+        }
+
+        /// A peer whose floor is above this build is incompatible and asks
+        /// for an urgent update; a peer this build is compatible with does
+        /// not.
+        #[test]
+        fn a_peer_requiring_a_newer_build_asks_for_an_urgent_update() {
+            let newer = requires_newer();
+            assert!(needs_urgent_update(&newer));
+            assert!(!needs_urgent_update(&OWN));
+            let mut fired = 0;
+            assert!(check_then(&newer, || fired += 1).is_err());
+            assert_eq!(fired, 1);
+            let mut fired = 0;
+            assert_eq!(check_then(&OWN, || fired += 1), Ok(OWN_VERSION));
+            assert_eq!(fired, 0);
+        }
+    }
+}
 
 use super::{
     Socket, SocketRead, TransportError, UdpError, UdpErrorKind,
@@ -102,7 +238,7 @@ const TOKEN_BUCKET_WINDOW: Duration = Duration::from_millis(100);
 /// (~1200 bytes) cannot be admitted, stalling connections at very low rates.
 /// 8 KiB (~6–7 max-size packets) provides enough headroom for burst handling
 /// without allowing large uncontrolled bursts.
-const MIN_BUCKET_CAPACITY_BYTES: usize = 8192;
+pub(in crate::transport) const MIN_BUCKET_CAPACITY_BYTES: usize = 8192;
 
 pub type SerializedMessage = Vec<u8>;
 
@@ -167,6 +303,7 @@ pub async fn create_connection_handler<S: Socket>(
             ledbat_min_ssthresh,
             congestion_config,
             ack_version_floor_override,
+            legacy_responder_override: None,
             // `create_connection_handler` is the test and tool entry point;
             // the node opens the transport through `open_udp_transport`.
             quic: None,
@@ -192,6 +329,10 @@ pub(crate) struct UdpTransportConfig {
     pub(crate) congestion_config: Option<CongestionControlConfig>,
     /// The #5161 version-carrying-ack floor override; `None` in production.
     pub(crate) ack_version_floor_override: Option<(u8, u8, u16)>,
+    /// Test override for `legacy_responder::LEGACY_RESPONDER_ENABLED`:
+    /// `Some(version)` turns the responder on and names that version in its
+    /// reply. `None` uses the constant.
+    pub(crate) legacy_responder_override: Option<String>,
     /// QUIC endpoint settings when `transport-quic` is on, `None` (no
     /// endpoint, no QUIC ingress) when it is off. See `transport::quic`.
     pub(crate) quic: Option<super::quic::QuicSettings>,
@@ -248,42 +389,57 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         .quic
         .as_ref()
         .and_then(|_| get_socket_virtual_time(&bind_addr));
-    // The node-wide egress cap exists only when `total-bandwidth-limit` is
-    // set and not 0 (`global_bandwidth` is set, and `from_total_limit`
-    // builds no cap for 0), so a node without it pays nothing. The cap runs
-    // on `RealTime`, as the listener built below does, in production and in
-    // simulation alike; waiters sleep on their own connection's time
-    // source. A cap on the network's `VirtualTime` would compute deficits on
-    // one clock for stream senders that sleep and time out on another.
+    // The node-wide egress cap is built whenever `global_bandwidth` is present,
+    // starting disabled (`rate == 0`) on uncapped nodes so the local dashboard
+    // can toggle a cap live without restarting (#6375). When disabled,
+    // `DemuxSocket::egress_cap()` returns `None` after a single relaxed load so
+    // uncapped sends skip bucket accounting completely.
     //
-    // The QUIC endpoint must run on the cap's clock (see
-    // `QuicEndpoint::bind`), and in simulation it runs on `VirtualTime`, so
-    // a simulated node that has both a cap and QUIC is refused rather than
-    // run on two clocks.
-    let egress_cap = config.global_bandwidth.as_ref().and_then(|manager| {
-        super::egress_cap::EgressCap::from_total_limit(manager.total_limit(), RealTime::new())
+    // The QUIC endpoint must run on the cap's clock: a hold's age is
+    // measured on the path's clock against a bound in the cap's time (see
+    // `QuicEndpoint::bind`). So a simulated node with QUIC builds the cap
+    // on the same `VirtualTime` as its endpoint; the cap's clock and its
+    // cancelable timers are then simulated time, and a seeded run repeats.
+    // If the endpoint then fails to bind (`bind_or_warn`), the cap stays on
+    // `VirtualTime` with no endpoint. Everywhere else, in production and in a simulated node
+    // without QUIC, the cap runs on `RealTime`, as the listener built below
+    // does: UDP stream senders sleep and time out on the connection's own
+    // time source, and a cap on `VirtualTime` would compute their deficits
+    // on another clock.
+    let egress_cap = config.global_bandwidth.as_ref().map(|manager| {
+        let initial_rate = manager.total_limit() as u64;
+        Arc::new(match quic_virtual_time.clone() {
+            Some(time) => super::egress_cap::EgressCap::new_live(initial_rate, time),
+            None => super::egress_cap::EgressCap::new_live(initial_rate, RealTime::new()),
+        })
     });
-    if quic_virtual_time.is_some() && egress_cap.is_some() {
-        return Err(TransportError::Other(anyhow::anyhow!(
-            "simulated node at {bind_addr} sets both transport-quic and \
-             total-bandwidth-limit: the egress cap runs on RealTime and the \
-             simulated QUIC endpoint on VirtualTime, so they cannot share a clock"
-        )));
-    }
     let socket = Arc::new(
         bind_socket_with_retry::<DemuxSocket<S>>(bind_addr, SOCKET_BIND_MAX_RETRIES)
             .await?
-            .with_egress_cap(egress_cap),
+            .with_shared_egress_cap(egress_cap),
     );
+    #[cfg(test)]
+    super::in_memory_socket::record_egress_cap_probe(bind_addr, Arc::downgrade(&socket));
     // With `transport-quic` off nothing is built and no QUIC ingress is
     // enabled, so QUIC-class datagrams stay `quic_ingress_no_ingress`. With
-    // it on the endpoint runs on the egress cap's clock (`RealTime`, see
-    // above; the simulation's `VirtualTime` in a simulation, which has no
-    // cap), authenticates with this node's transport key, and has an empty
-    // allow-set: nothing reaches it until an upgrade path allows a peer.
-    let quic_endpoint = config.quic.as_ref().and_then(|settings| {
+    // it on the endpoint runs on the egress cap's clock (`RealTime`, or the
+    // simulation's `VirtualTime` in a simulation, see above), authenticates
+    // with this node's transport key, and has an empty allow-set: nothing reaches it until an upgrade path allows a peer.
+    // Each QUIC connection's window is capped at the rate the UDP token
+    // bucket paces a connection at (`quic::recycle::CappedCubic`).
+    let quic_settings = config
+        .quic
+        .clone()
+        .map(|settings| super::quic::QuicSettings {
+            rate_limit: super::quic::config::QuicRateLimit::new(
+                config.bandwidth_limit,
+                config.global_bandwidth.clone(),
+            ),
+            ..settings
+        });
+    let quic_endpoint = quic_settings.as_ref().and_then(|settings| {
         let socket = socket.clone();
-        match quic_virtual_time {
+        match quic_virtual_time.clone() {
             // Building the endpoint draws quinn's RNG seed from `GlobalRng`.
             // A side stream (named by the bind address) keeps that draw out
             // of the run's main stream, so an endpoint that is bound and idle
@@ -304,6 +460,76 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         }
     });
 
+    // A node whose QUIC endpoint cannot be built, with no UDP to fall back to
+    // (`breaker::UDP_FALLBACK` is true today, so this never fires), has no
+    // transport: it exits after the update check, so the release that fixes it
+    // is staged first (`quic::fatal_exit`, W-S6).
+    #[cfg(feature = "testing")]
+    let quic_endpoint =
+        if quic_endpoint.is_some() && std::env::var_os(TEST_QUIC_BIND_FAILS_ENV).is_some() {
+            tracing::warn!("Test build: the QUIC endpoint is treated as not built");
+            None
+        } else {
+            quic_endpoint
+        };
+    if quic_settings.is_some()
+        && quic_endpoint.is_none()
+        && super::quic::fatal_exit::bind_failure_is_fatal()
+    {
+        crate::node::exit_for_quic_bind_failure().await;
+    }
+
+    // Native joins carry application data at once, which `shadow` promises to
+    // keep on UDP, so only a node whose configured mode is `prefer` admits
+    // them (a shadow or off node is never native-ready, gateway joins included).
+    let admits_native = config
+        .quic_policy
+        .as_ref()
+        .is_some_and(|policy| policy.mode() == super::quic::QuicMode::Prefer);
+    // Gateway admission of native joins from sources nobody named (#5940
+    // A7b), on the endpoint's clock. On for every gateway since the floor
+    // release (`admission::enabled_at`; a test can turn it off or on for one
+    // listener). On a non-gateway, or with admission off, the only additions
+    // are an idle queue and its poll, one atomic load per datagram from a
+    // source not on the allow-set, and counters that stay 0.
+    admit_native_joins_if_on(
+        quic_endpoint.as_ref(),
+        is_gateway,
+        admits_native,
+        bind_addr,
+        quic_virtual_time.clone(),
+    );
+    // What a node that rebuilds its endpoint when it dies (`quic::rebuild`)
+    // builds in place of the dead one: the same build, on this socket.
+    let rebuild_endpoint = quic_endpoint
+        .as_ref()
+        .and(quic_settings.clone())
+        .map(|settings| {
+            endpoint_rebuilder(
+                socket.clone(),
+                bind_addr,
+                keypair.clone(),
+                is_gateway,
+                admits_native,
+                settings,
+                quic_virtual_time.clone(),
+            )
+        });
+
+    // Test builds only: kill the endpoint after the delay this variable
+    // names, through a caught socket adapter panic, so a real-process test can
+    // drive the node's reaction to endpoint death
+    // (`tests/graceful_shutdown_exit_code.rs`). `testing` is not a release
+    // feature: the release workflows build `-p freenet` without it. A
+    // workspace-wide build does get it, because fdev enables it, so such a
+    // binary obeys this variable too; nothing sets it outside the tests.
+    #[cfg(feature = "testing")]
+    if let Some(endpoint) = &quic_endpoint {
+        fail_endpoint_from_env(endpoint);
+    }
+    if let (Some(_), Some(settings)) = (&quic_endpoint, &quic_settings) {
+        super::TRANSPORT_METRICS.set_quic_flow_control_window_bytes(settings.window_bytes());
+    }
     #[cfg(any(test, feature = "testing"))]
     if let Some(endpoint) = &quic_endpoint {
         super::in_memory_socket::record_quic_endpoint_clock(bind_addr, endpoint.clock_type());
@@ -314,50 +540,346 @@ pub(super) async fn bind_udp_listener<S: Socket>(
         is_gateway,
         "UDP socket bound successfully"
     );
-    let (och, new_connection_notifier, listen_handle) = OutboundConnectionHandler::config_listener(
+    OutboundConnectionHandler::config_listener(
         socket,
         keypair,
         is_gateway,
         (listen_host, listen_port).into(),
         config,
         quic_endpoint,
-    )?;
-    Ok((
-        och,
-        InboundConnectionHandler {
-            new_connection_notifier,
-        },
-        listen_handle,
-    ))
+        rebuild_endpoint,
+    )
+}
+
+/// Admit native joins from sources nobody named on `endpoint`, on the
+/// endpoint's clock, when this gateway does (`quic::admission`) and its mode is
+/// `prefer` (`prefer`): native joins carry application data, which `shadow`
+/// keeps on UDP.
+fn admit_native_joins_if_on(
+    endpoint: Option<&super::quic::QuicEndpoint>,
+    is_gateway: bool,
+    prefer: bool,
+    bind_addr: SocketAddr,
+    quic_virtual_time: Option<VirtualTime>,
+) {
+    if let Some(endpoint) = endpoint.filter(|_| prefer) {
+        if super::quic::admission::enabled_at(is_gateway, bind_addr) {
+            let enabled = match quic_virtual_time {
+                Some(time) => endpoint.enable_gateway_admission(time),
+                None => endpoint.enable_gateway_admission(RealTime::new()),
+            };
+            tracing::info!(enabled, "QUIC gateway admission of native joins");
+        }
+    }
+}
+
+/// How a node that rebuilds its endpoint (`quic::rebuild`) builds one in
+/// place of a dead one: as `bind_udp_listener` built the first, on the same
+/// socket, clock (and `GlobalRng` side stream, in a simulation), settings and
+/// key, with the same admission, replacing the socket's QUIC ingress
+/// (`QuicEndpoint::rebuild`). The test-only faults of the first build (the
+/// endpoint-down variable, the trace's `fail_endpoint_at`) are not set again.
+fn endpoint_rebuilder<S: Socket>(
+    socket: Arc<DemuxSocket<S>>,
+    bind_addr: SocketAddr,
+    keypair: TransportKeypair,
+    is_gateway: bool,
+    prefer: bool,
+    settings: super::quic::QuicSettings,
+    quic_virtual_time: Option<VirtualTime>,
+) -> super::quic::rebuild::EndpointFactory {
+    use super::quic::QuicEndpoint;
+    Box::new(move || {
+        let built = match quic_virtual_time.clone() {
+            Some(time) => GlobalRng::with_side_stream(side_stream_of(bind_addr), || {
+                QuicEndpoint::rebuild(socket.clone(), bind_addr, time, &settings, &keypair)
+            }),
+            None => QuicEndpoint::rebuild(
+                socket.clone(),
+                bind_addr,
+                RealTime::new(),
+                &settings,
+                &keypair,
+            ),
+        };
+        let endpoint = match built {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                tracing::warn!(%error, %bind_addr, "Could not rebuild the QUIC endpoint");
+                return None;
+            }
+        };
+        admit_native_joins_if_on(
+            Some(&endpoint),
+            is_gateway,
+            prefer,
+            bind_addr,
+            quic_virtual_time.clone(),
+        );
+        Some(endpoint)
+    })
+}
+
+/// What runs on one QUIC endpoint besides quinn's own drivers, held by the
+/// listener for as long as it reads the socket that feeds the endpoint. The
+/// node replaces all of it when it rebuilds its endpoint (`quic::rebuild`).
+pub(super) struct QuicStack {
+    /// The endpoint, with its allow-set empty until an upgrade allows a peer
+    /// (#5940). Read only by tests; held for its owner share.
+    #[cfg_attr(not(test), allow(dead_code))]
+    endpoint: super::quic::QuicEndpoint,
+    /// The connection attempts the endpoint's accept loop hands on, when it
+    /// runs (`UdpTransportConfig::task_registrar` was set) and the node has no
+    /// upgrades to route them to (`upgrades`): nothing allows a peer then,
+    /// so no attempt is handed on. Each queued attempt would keep quinn's
+    /// endpoint alive until drained or dropped.
+    _attempts: Option<mpsc::Receiver<super::quic::EndpointAttempt>>,
+    /// The node's upgrades on this endpoint. Holds an endpoint share, and
+    /// every connection holds these while it lives; the router and the
+    /// listener's `upgrade_site` hold them weakly.
+    upgrades: Option<Arc<super::quic::upgrade::driver::QuicUpgrades>>,
+}
+
+/// Where a task of a QUIC stack is handed when it starts.
+type RegisterTask<'a> = &'a mut dyn FnMut(&'static str, tokio::task::JoinHandle<()>);
+
+/// Start what runs on `endpoint`: its accept loop and, with a policy, the
+/// upgrades and their attempt router, handing each task to `register` (the
+/// node's monitor, or the rebuild loop). Without `register` (tools and tests)
+/// no accept loop is started. `permits` are the node's path permits when an
+/// earlier endpoint's upgrades had them, so the cap holds across a rebuild.
+/// `arm_faults` sets the test-only faults of the first build.
+#[allow(clippy::too_many_arguments)]
+fn start_quic_stack(
+    endpoint: super::quic::QuicEndpoint,
+    mut register: Option<RegisterTask<'_>>,
+    policy: Option<super::quic::upgrade::policy::QuicPolicyConfig>,
+    permits: Option<super::quic::upgrade::policy::QuicPathPermits>,
+    local_key: TransportPublicKey,
+    socket_addr: SocketAddr,
+    native_rate: super::quic::config::QuicRateLimit,
+    join_handoff: Option<
+        mpsc::Sender<super::peer_connection::native_connection::NativePeerConnection>,
+    >,
+    arm_faults: bool,
+) -> QuicStack {
+    // The endpoint's accept loop runs from the start. Its allow-set is empty
+    // until an upgrade allows a peer. The upgrades' router consumes its queue.
+    let attempts = register.as_mut().and_then(|register| {
+        let (attempts, attempts_rx) = mpsc::channel(super::quic::config::MAX_INCOMING);
+        let started = endpoint.spawn_accept_loop_with(&mut **register, attempts);
+        #[cfg(any(test, feature = "testing"))]
+        if started {
+            super::in_memory_socket::record_quic_accept_loop(socket_addr);
+        }
+        started.then_some(attempts_rx)
+    });
+    let time_source = RealTime::new();
+    let upgrades = build_quic_upgrades(
+        Some(&endpoint),
+        policy,
+        register.is_some(),
+        permits,
+        local_key,
+        socket_addr,
+        &time_source,
+        native_rate,
+        arm_faults,
+    );
+    // Completed gateway joins go to the node's inbound connections
+    // (`InboundConnectionHandler`); without a hand-off they are closed.
+    if let (Some(upgrades), Some(to_node)) = (&upgrades, join_handoff) {
+        upgrades.set_join_handoff(to_node);
+    }
+    // With upgrades the router takes the queue; without them the listener
+    // holds it, so the accept loop still has a live consumer.
+    let attempts = match (&upgrades, register, attempts) {
+        (Some(upgrades), Some(register), Some(attempts)) => {
+            upgrades.spawn_attempt_router_with(register, attempts);
+            None
+        }
+        (_, _, attempts) => attempts,
+    };
+    QuicStack {
+        endpoint,
+        _attempts: attempts,
+        upgrades,
+    }
+}
+
+/// The listener's QUIC stack, shared with the rebuild loop (weakly).
+type QuicStackSlot = Arc<parking_lot::Mutex<Option<QuicStack>>>;
+
+/// What a node that rebuilds its endpoint (`quic::rebuild`) needs to start
+/// a new stack on the new endpoint, as `new_listener` started the first.
+struct StackInputs {
+    policy: Option<super::quic::upgrade::policy::QuicPolicyConfig>,
+    local_key: TransportPublicKey,
+    socket_addr: SocketAddr,
+    native_rate: super::quic::config::QuicRateLimit,
+    /// Where completed gateway joins go (#5940, phase B).
+    join_handoff:
+        Option<mpsc::Sender<super::peer_connection::native_connection::NativePeerConnection>>,
+}
+
+/// Start the task that rebuilds the endpoint whenever it dies
+/// (`quic::rebuild::run`), registered with the node's monitor, handing it
+/// `first_tasks`, those serving the first endpoint. Each rebuild
+/// builds an endpoint with `factory`, starts its stack, points `site` at
+/// its upgrades and swaps it into `slot`, dropping the dead stack. The task
+/// holds `slot` weakly and stops when `stop` resolves (the listener holds
+/// its sender), then drops everything it holds and parks, as the accept
+/// loop does, since the monitor reads any end as a failure. It ends only
+/// when a task serving the endpoint ends while the endpoint stays up, which
+/// the monitor then reports.
+#[allow(clippy::too_many_arguments)]
+fn spawn_endpoint_rebuild(
+    registrar: &crate::node::background_task_monitor::LateRegistrar,
+    mut factory: super::quic::rebuild::EndpointFactory,
+    slot: std::sync::Weak<parking_lot::Mutex<Option<QuicStack>>>,
+    site: super::quic::upgrade::driver::UpgradeSite,
+    first: super::quic::QuicAvailabilityWatch,
+    first_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    node: tokio::sync::watch::Sender<super::quic::QuicAvailability>,
+    stop: oneshot::Receiver<()>,
+    inputs: StackInputs,
+) {
+    use super::quic::rebuild::{self, RebuildEnd, Rebuilt};
+    use super::quic::upgrade::driver::PathClock;
+    let clock = get_socket_virtual_time(&inputs.socket_addr)
+        .map_or_else(|| PathClock::Real(RealTime::new()), PathClock::Virtual);
+    #[cfg(any(test, feature = "testing"))]
+    let trace = super::in_memory_socket::quic_upgrade_trace_at(inputs.socket_addr);
+    #[cfg(any(test, feature = "testing"))]
+    let trace_clock = clock.clone();
+    let rebuild = move || {
+        // The listener is gone: the node is stopping, and `stop` ends the loop.
+        let slot = slot.upgrade()?;
+        let endpoint = factory()?;
+        let availability = endpoint.availability();
+        let permits = slot
+            .lock()
+            .as_ref()
+            .and_then(|stack| stack.upgrades.as_ref())
+            .map(|upgrades| upgrades.permits().clone());
+        let mut tasks = Vec::new();
+        let stack = start_quic_stack(
+            endpoint,
+            Some(
+                &mut |name: &'static str, handle: tokio::task::JoinHandle<()>| {
+                    tasks.push((name, handle))
+                },
+            ),
+            inputs.policy,
+            permits,
+            inputs.local_key.clone(),
+            inputs.socket_addr,
+            inputs.native_rate.clone(),
+            inputs.join_handoff.clone(),
+            false,
+        );
+        site.replace(stack.upgrades.as_ref());
+        let dead = slot.lock().replace(stack);
+        // Dropped outside the lock: the dead endpoint, its upgrades and its
+        // queued attempts.
+        drop(dead);
+        super::TRANSPORT_METRICS
+            .record_quic_endpoint_rebuilt(availability.get() == super::quic::QuicAvailability::Up);
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(trace) = &trace {
+            let ms = trace_clock.now_nanos() / 1_000_000;
+            trace.record(trace.addr(), 0, format!("rebuilt the endpoint at {ms} ms"));
+        }
+        Some(Rebuilt {
+            availability,
+            tasks,
+        })
+    };
+    let handle = GlobalExecutor::spawn(async move {
+        // A `let`, so the loop's future, and the socket its factory holds,
+        // are dropped before the park below.
+        let end = rebuild::run(
+            clock,
+            first,
+            first_tasks,
+            node,
+            rebuild,
+            rebuild::jitter_sample,
+            stop,
+        )
+        .await;
+        match end {
+            RebuildEnd::Stopped => {
+                tracing::debug!("QUIC endpoint rebuild stopped; parking");
+                std::future::pending::<()>().await;
+            }
+            RebuildEnd::TaskEnded(task) => {
+                tracing::error!(task, "A task serving the rebuilt QUIC endpoint ended");
+            }
+        }
+    });
+    registrar.register("quic_endpoint_rebuild", handle);
 }
 
 /// The node's QUIC upgrades, when it has what they need: an endpoint, a policy
-/// and a registrar for the attempt router.
+/// and a registrar for the attempt router. `permits` are the node's path
+/// permits from an earlier endpoint's upgrades, if any (`quic::rebuild`).
+/// `arm_faults` sets the trace's endpoint fault (tests): only for the first
+/// endpoint, since one rebuilt after it would be failed again at once.
+#[allow(clippy::too_many_arguments)]
 fn build_quic_upgrades(
     endpoint: Option<&super::quic::QuicEndpoint>,
     policy: Option<super::quic::upgrade::policy::QuicPolicyConfig>,
-    registrar: Option<&crate::node::background_task_monitor::LateRegistrar>,
+    has_registrar: bool,
+    permits: Option<super::quic::upgrade::policy::QuicPathPermits>,
     local_key: TransportPublicKey,
     socket_addr: SocketAddr,
     time_source: &RealTime,
+    native_rate: super::quic::config::QuicRateLimit,
+    arm_faults: bool,
 ) -> Option<Arc<super::quic::upgrade::driver::QuicUpgrades>> {
     use super::quic::upgrade::driver::{PathClock, QuicUpgrades};
-    let (endpoint, policy, _registrar) = (endpoint?, policy?, registrar?);
+    #[cfg(not(any(test, feature = "testing")))]
+    let _ = arm_faults;
+    let (endpoint, policy) = (endpoint?, policy?);
+    if !has_registrar {
+        return None;
+    }
     let policy =
         super::quic::upgrade::policy::QuicPolicy::from_config(policy, endpoint.availability());
+    let policy = match permits {
+        Some(permits) => policy.sharing_permits(permits),
+        None => policy,
+    };
     // The clock quinn runs on (`bind_udp_listener`).
     let path_clock = get_socket_virtual_time(&socket_addr)
         .map_or_else(|| PathClock::Real(time_source.clone()), PathClock::Virtual);
+    let wall = path_clock.clone();
+    super::TRANSPORT_METRICS
+        .quic_data
+        .set_share(policy.share_source(Box::new(move || wall.wall_now())));
     #[cfg(any(test, feature = "testing"))]
     let trace = super::in_memory_socket::quic_upgrade_trace_at(socket_addr);
     #[cfg(any(test, feature = "testing"))]
-    if let Some(at) = trace.as_ref().and_then(|trace| trace.down_at()) {
+    if let Some(at) = trace
+        .as_ref()
+        .filter(|_| arm_faults)
+        .and_then(|trace| trace.down_at())
+    {
         let failing = endpoint.clone();
         let clock = path_clock.clone();
+        let noted = trace.clone();
         // Bounded by `at`, and holds an endpoint share only until then.
         drop(GlobalExecutor::spawn(async move {
             clock.sleep(at).await;
             failing.fail_driver();
+            // Recorded so a test can check the fault ran rather than infer it,
+            // with the time on the clock the fault was set on: a record's `at`
+            // is on the recording host's own clock.
+            if let Some(trace) = noted {
+                let ms = clock.now_nanos() / 1_000_000;
+                trace.record(trace.addr(), 0, format!("failed the endpoint at {ms} ms"));
+            }
         }));
     }
     Some(QuicUpgrades::new(
@@ -365,6 +887,7 @@ fn build_quic_upgrades(
         policy,
         local_key,
         path_clock,
+        native_rate,
         #[cfg(any(test, feature = "testing"))]
         trace,
     ))
@@ -390,6 +913,7 @@ pub(crate) async fn open_udp_transport<S: Socket>(
     is_gateway: bool,
     config: UdpTransportConfig,
 ) -> Result<super::TransportHandle, TransportError> {
+    let task_registrar = config.task_registrar.clone();
     let (outbound, inbound, listen_task) =
         bind_udp_listener::<S>(keypair, listen_host, listen_port, is_gateway, config).await?;
     // The QUIC crash-loop breaker (#5940) arms only now, with the socket
@@ -398,25 +922,209 @@ pub(crate) async fn open_udp_transport<S: Socket>(
     // arming follows the endpoint immediately.
     super::quic::breaker::arm_if_quic_up(
         outbound.quic_availability().get() == super::quic::liveness::QuicAvailability::Up,
+        task_registrar.as_ref(),
     );
-    Ok(udp_transport_handle(outbound, inbound, listen_task))
+    // A supervised gateway exits for its supervisor to restart it when that
+    // restores QUIC (#5940): its endpoint died, or the crash-breaker
+    // cooldown that kept QUIC off for this run ended. With no UDP to fall
+    // back to (#6151) a supervised peer exits for an endpoint death too.
+    // Every other node keeps running over UDP.
+    let restart = gateway_quic_restart(
+        super::quic::liveness::restarts_for_quic(is_gateway),
+        super::quic::liveness::gateway_quic_restarts(is_gateway),
+        super::quic::liveness::gateway_supervisor_unverified(),
+        outbound.quic_availability(),
+        super::quic::breaker::quic_restore_at(),
+        std::time::SystemTime::now(),
+    );
+    Ok(udp_transport_handle(
+        outbound,
+        inbound,
+        listen_task,
+        restart,
+    ))
+}
+
+/// Test builds only: when set, the QUIC endpoint is treated as not built, as
+/// a failed bind leaves it, so a real-process test can drive the node's
+/// reaction (`tests/graceful_shutdown_exit_code.rs`).
+#[cfg(feature = "testing")]
+const TEST_QUIC_BIND_FAILS_ENV: &str = "FREENET_TEST_QUIC_BIND_FAILS";
+
+/// The variable [`fail_endpoint_from_env`] reads: seconds after the bind.
+#[cfg(feature = "testing")]
+const TEST_QUIC_ENDPOINT_DOWN_ENV: &str = "FREENET_TEST_QUIC_ENDPOINT_DOWN_AFTER_SECS";
+
+/// Kill `endpoint` [`TEST_QUIC_ENDPOINT_DOWN_ENV`] seconds from now, if set.
+#[cfg(feature = "testing")]
+fn fail_endpoint_from_env(endpoint: &super::quic::QuicEndpoint) {
+    let Some(secs) = std::env::var(TEST_QUIC_ENDPOINT_DOWN_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    else {
+        return;
+    };
+    tracing::warn!(secs, "Test build: the QUIC endpoint will be failed");
+    let endpoint = endpoint.clone();
+    drop(GlobalExecutor::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        endpoint.panic_adapter();
+    }));
+}
+
+/// The least time a gateway runs before it restarts at the end of a
+/// crash-breaker cooldown. Longer than the binary's startup update-check
+/// jitter (up to 60 s, `bin/freenet.rs`), so that check has run before the
+/// exit; the binary pins the ordering in a test. The exit code is 42 at any
+/// uptime (`node::p2p_impl::listener_exit_code`).
+#[doc(hidden)]
+pub const QUIC_RESTORE_MIN_UPTIME: Duration = Duration::from_secs(90);
+
+/// When a gateway exits to restore QUIC.
+#[derive(Debug, Default)]
+pub(crate) struct GatewayQuicRestartWatch {
+    /// The endpoint whose death ends the run.
+    pub endpoint: Option<super::quic::liveness::QuicAvailabilityWatch>,
+    /// How long until the breaker cooldown that kept QUIC off ends.
+    pub restore_after: Option<Duration>,
+}
+
+/// What the listener of this node watches to restore QUIC. `enabled` is the
+/// binary's switch (`liveness::gateway_quic_restarts`), `unverified` whether
+/// the binary runs under systemd without its own unit's marker
+/// (`liveness::gateway_supervisor_unverified`), `restore_at` the end of a
+/// cooldown that keeps QUIC off for this run (`breaker::quic_restore_at`).
+/// `None` for a peer and for a gateway without the switch, which logs a WARN
+/// when its supervisor is unverified and an ERROR when its QUIC stays off
+/// until it restarts. The endpoint is watched when it is up, and when it is
+/// already down at open (a death between the bind and here).
+pub(in crate::transport) fn gateway_quic_restart(
+    is_gateway: bool,
+    enabled: bool,
+    unverified: bool,
+    availability: super::quic::liveness::QuicAvailabilityWatch,
+    restore_at: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> Option<GatewayQuicRestartWatch> {
+    use super::quic::liveness::QuicAvailability;
+    if !is_gateway {
+        return None;
+    }
+    if !enabled && unverified {
+        tracing::warn!(
+            "This node runs under systemd, but its unit does not set FREENET_SUPERVISED=1, \
+             so it does not restart itself to restore QUIC: if its QUIC endpoint dies or a \
+             crash-breaker cooldown keeps QUIC off, it keeps running until it is restarted, \
+             over UDP while UDP exists and with no transport once it is gone. Set FREENET_SUPERVISED=1 in the unit if it restarts the node on exit \
+             code 42 (units written by `freenet service install` do)"
+        );
+    }
+    if !enabled {
+        if let Some(at) = restore_at {
+            tracing::error!(
+                cooldown_end = %chrono::DateTime::<chrono::Utc>::from(at).to_rfc3339(),
+                "QUIC is off on this gateway until it restarts: the crash-breaker cooldown \
+                 ends at the time shown, but this gateway is not run with \
+                 FREENET_SUPERVISED=1, so it does not restart itself. Restart it after that time \
+                 to turn QUIC back on"
+            );
+        }
+        return None;
+    }
+    let endpoint = matches!(
+        availability.get(),
+        QuicAvailability::Up | QuicAvailability::Down
+    )
+    .then_some(availability);
+    let restore_after = restore_at.map(|at| {
+        at.duration_since(now)
+            .unwrap_or(Duration::ZERO)
+            .max(QUIC_RESTORE_MIN_UPTIME)
+    });
+    (endpoint.is_some() || restore_after.is_some()).then_some(GatewayQuicRestartWatch {
+        endpoint,
+        restore_after,
+    })
 }
 
 /// Assemble the handle from the UDP transport's parts. Outbound connect and
 /// expected-inbound registration share one expected-IP set: the tracker is a
-/// view of the connector's set.
+/// view of the connector's set. With `restart`, the listener also ends when
+/// the gateway should restart to restore QUIC ([`listener_liveness`]).
 pub(crate) fn udp_transport_handle<S: Socket>(
     outbound: OutboundConnectionHandler<S>,
     inbound: InboundConnectionHandler<S>,
     listen_task: tokio::task::JoinHandle<TransportError>,
+    restart: Option<GatewayQuicRestartWatch>,
 ) -> super::TransportHandle {
+    if restart
+        .as_ref()
+        .is_some_and(|watch| watch.endpoint.is_some())
+    {
+        super::quic::liveness::exit_for_endpoint_death();
+    }
+    let egress_cap = outbound.egress_cap_handle();
     super::TransportHandle {
         quic_endpoint: outbound.quic_availability().get()
             != super::quic::liveness::QuicAvailability::Disabled,
+        quic_availability: outbound.quic_availability(),
+        egress_cap,
         expected_inbound: Arc::new(outbound.expected_inbound_tracker()),
         connector: Arc::new(outbound),
         acceptor: Box::new(inbound),
-        listener: Box::pin(async move { super::ListenerExit::from_join(listen_task.await) }),
+        listener: Box::pin(listener_liveness(
+            listen_task,
+            restart,
+            super::quic::breaker::note_endpoint_down_exit_once,
+        )),
+    }
+}
+
+/// The transport's listener liveness: the listen task's end, or, with
+/// `restart`, the death of the watched QUIC endpoint
+/// ([`super::ListenerExit::QuicEndpointDown`]) or the end of the breaker
+/// cooldown ([`super::ListenerExit::QuicCooldownEnded`]), whichever comes
+/// first. A death ends it only once `record` noted it in the crash-loop
+/// breaker's marker (`breaker::note_endpoint_down_exit`), so the next start
+/// can count it; a death that cannot be noted leaves the node running.
+pub(in crate::transport) async fn listener_liveness(
+    mut listen_task: tokio::task::JoinHandle<TransportError>,
+    restart: Option<GatewayQuicRestartWatch>,
+    record: fn(std::time::SystemTime) -> bool,
+) -> super::ListenerExit {
+    let Some(GatewayQuicRestartWatch {
+        endpoint,
+        restore_after,
+    }) = restart
+    else {
+        return super::ListenerExit::from_join(listen_task.await);
+    };
+    // Resolves when the endpoint died and the exit is recorded in the
+    // crash-breaker marker. Unrecorded (the breaker overridden, or no marker
+    // to write), the next start could not count the exit, and a death that
+    // repeats at every start would restart the node without bound, so the
+    // node keeps running over UDP instead. `record` logs which case it is.
+    let died = async move {
+        match endpoint {
+            Some(availability) => availability.died().await,
+            None => std::future::pending().await,
+        }
+        if record(std::time::SystemTime::now()) {
+            return;
+        }
+        std::future::pending::<()>().await
+    };
+    let cooled = async move {
+        match restore_after {
+            // Only the binary enables this, so the clock is real here.
+            Some(after) => tokio::time::sleep(after).await,
+            None => std::future::pending().await,
+        }
+    };
+    crate::deterministic_select! {
+        ended = &mut listen_task => super::ListenerExit::from_join(ended),
+        () = died => super::ListenerExit::QuicEndpointDown,
+        () = cooled => super::ListenerExit::QuicCooldownEnded,
     }
 }
 
@@ -458,7 +1166,17 @@ async fn bind_socket_with_retry<S: Socket>(
 /// Receives  new inbound connections from the network.
 pub struct InboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     new_connection_notifier: mpsc::Receiver<PeerConnection<S, TS>>,
+    /// Gateway joins completed over QUIC (#5940, phase B), handed over by
+    /// every QUIC stack this listener runs (the first and each rebuilt one).
+    /// `Some` whenever the node has a QUIC endpoint; `None` without one, or
+    /// once every sender is gone.
+    native_joins:
+        Option<mpsc::Receiver<super::peer_connection::native_connection::NativePeerConnection>>,
 }
+
+/// Completed QUIC gateway joins waiting for the node to take them; the
+/// upgrades close one that finds the queue full (`handoff_full`).
+const NATIVE_JOIN_HANDOFF: usize = 64;
 
 impl<S: Send + Sync, TS: TimeSource> InboundConnectionHandler<S, TS> {
     pub async fn next_connection(&mut self) -> Option<PeerConnection<S, TS>> {
@@ -468,11 +1186,33 @@ impl<S: Send + Sync, TS: TimeSource> InboundConnectionHandler<S, TS> {
 
 impl<S: Socket> super::InboundAcceptor for InboundConnectionHandler<S> {
     fn next_connection(&mut self) -> super::NextConnection<'_> {
-        // `mpsc::Receiver::recv` is cancel-safe, so the boxed future is too.
+        // `mpsc::Receiver::recv` is cancel-safe, so the boxed future is too:
+        // a connection is taken from a channel only by the branch that
+        // returns it.
         Box::pin(async move {
-            InboundConnectionHandler::<S>::next_connection(self)
-                .await
-                .map(|conn| Box::new(conn) as Box<dyn super::PeerConnectionApi>)
+            loop {
+                let native_closed = {
+                    let native = async {
+                        match self.native_joins.as_mut() {
+                            Some(native_joins) => native_joins.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        conn = self.new_connection_notifier.recv() => {
+                            return conn.map(|conn| Box::new(conn) as Box<dyn super::PeerConnectionApi>);
+                        }
+                        joined = native => match joined {
+                            Some(conn) => return Some(Box::new(conn) as Box<dyn super::PeerConnectionApi>),
+                            None => true,
+                        },
+                    }
+                };
+                // The upgrades are gone: only the UDP listener is left.
+                if native_closed {
+                    self.native_joins = None;
+                }
+            }
         })
     }
 }
@@ -486,9 +1226,14 @@ pub struct OutboundConnectionHandler<S = UdpSocket, TS: TimeSource = RealTime> {
     quic_availability: super::quic::QuicAvailabilityWatch,
     /// How a new connection joins the node's QUIC upgrades.
     upgrade_site: super::quic::upgrade::driver::UpgradeSite,
+    /// Shared live-reconfigurable egress cap handle from the bound socket.
+    egress_cap: Option<Arc<super::egress_cap::EgressCap>>,
     /// The listener's QUIC endpoint, so tests can fail its driver.
     #[cfg(test)]
     quic_endpoint: Option<super::quic::QuicEndpoint>,
+    /// The listener's QUIC stack, so tests can reach a rebuilt endpoint.
+    #[cfg(test)]
+    quic_stack: std::sync::Weak<parking_lot::Mutex<Option<QuicStack>>>,
 }
 
 impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
@@ -498,8 +1243,11 @@ impl<S, TS: TimeSource> Clone for OutboundConnectionHandler<S, TS> {
             expected_non_gateway: self.expected_non_gateway.clone(),
             quic_availability: self.quic_availability.clone(),
             upgrade_site: self.upgrade_site.clone(),
+            egress_cap: self.egress_cap.clone(),
             #[cfg(test)]
             quic_endpoint: self.quic_endpoint.clone(),
+            #[cfg(test)]
+            quic_stack: self.quic_stack.clone(),
         }
     }
 }
@@ -513,18 +1261,44 @@ impl<S, TS: TimeSource> OutboundConnectionHandler<S, TS> {
         self.quic_availability.clone()
     }
 
+    /// Shared live-reconfigurable egress cap attached to this transport's socket.
+    pub(crate) fn egress_cap_handle(&self) -> Option<Arc<super::egress_cap::EgressCap>> {
+        self.egress_cap.clone()
+    }
+
     /// The listener's QUIC endpoint, if it has one (tests).
     #[cfg(test)]
     pub(crate) fn quic_endpoint(&self) -> Option<&super::quic::QuicEndpoint> {
         self.quic_endpoint.as_ref()
     }
+
+    /// The path permits of the listener's current upgrades, when it has
+    /// some (tests).
+    #[cfg(test)]
+    pub(crate) fn current_quic_permits(
+        &self,
+    ) -> Option<super::quic::upgrade::policy::QuicPathPermits> {
+        let stack = self.quic_stack.upgrade()?;
+        let stack = stack.lock();
+        let upgrades = stack.as_ref()?.upgrades.as_ref()?;
+        Some(upgrades.permits().clone())
+    }
+
+    /// The listener's current QUIC endpoint: the one it rebuilt last, or the
+    /// first (tests). `None` once the listener is gone.
+    #[cfg(test)]
+    pub(crate) fn current_quic_endpoint(&self) -> Option<super::quic::QuicEndpoint> {
+        let stack = self.quic_stack.upgrade()?;
+        let stack = stack.lock();
+        stack.as_ref().map(|stack| stack.endpoint.clone())
+    }
 }
 
-/// Return type for `config_listener`: the outbound handler, inbound connection receiver,
+/// Return type for `config_listener`: the outbound handler, inbound connection handler,
 /// and the JoinHandle for the UDP listen task (must be monitored for unexpected exits).
 type ListenerSetup<S> = (
     OutboundConnectionHandler<S>,
-    mpsc::Receiver<PeerConnection<S>>,
+    InboundConnectionHandler<S>,
     tokio::task::JoinHandle<TransportError>,
 );
 
@@ -537,29 +1311,24 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         socket_addr: SocketAddr,
         config: UdpTransportConfig,
         quic_endpoint: Option<super::quic::QuicEndpoint>,
+        rebuild_endpoint: Option<super::quic::rebuild::EndpointFactory>,
     ) -> Result<ListenerSetup<S>, TransportError> {
-        let (transport, connection_handler, new_connection_notifier) = Self::new_listener(
+        let (mut transport, connection_handler, inbound) = Self::new_listener(
             socket,
             keypair,
             is_gateway,
             socket_addr,
             config,
             quic_endpoint,
+            rebuild_endpoint,
         );
         // Packets are now sent directly to socket from each connection,
         // bypassing the centralized rate limiter that was causing serialization bottlenecks.
         // Per-connection rate limiting is handled by TokenBucket and LEDBAT in RemoteConnection.
-        let listen_handle = GlobalExecutor::spawn(RANDOM_U64.scope(
-            {
-                // Use GlobalRng for deterministic simulation
-                let seed = GlobalRng::random_u64();
-                let mut rng = StdRng::seed_from_u64(seed);
-                rng.random()
-            },
-            transport.listen(),
-        ));
+        transport.accepted_keys = AcceptedKeys::for_new_listener();
+        let listen_handle = GlobalExecutor::spawn(transport.listen());
 
-        Ok((connection_handler, new_connection_notifier, listen_handle))
+        Ok((connection_handler, inbound, listen_handle))
     }
 
     /// Build the listener (not yet running) and the handles onto it.
@@ -571,10 +1340,11 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         socket_addr: SocketAddr,
         config: UdpTransportConfig,
         quic_endpoint: Option<super::quic::QuicEndpoint>,
+        rebuild_endpoint: Option<super::quic::rebuild::EndpointFactory>,
     ) -> (
         UdpPacketsListener<S>,
         OutboundConnectionHandler<S>,
-        mpsc::Receiver<PeerConnection<S>>,
+        InboundConnectionHandler<S>,
     ) {
         let UdpTransportConfig {
             bandwidth_limit,
@@ -582,6 +1352,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             ledbat_min_ssthresh,
             congestion_config,
             ack_version_floor_override,
+            legacy_responder_override,
             // Used by `bind_udp_listener`, which built `quic_endpoint` from it.
             quic: _,
             quic_policy,
@@ -591,50 +1362,118 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         let (conn_handler_sender, conn_handler_receiver) = mpsc::channel(100);
         let (new_connection_sender, new_connection_notifier) = mpsc::channel(10);
         let expected_non_gateway = Arc::new(DashSet::new());
-        let quic_availability = quic_endpoint.as_ref().map_or_else(
+        let endpoint_availability = quic_endpoint.as_ref().map_or_else(
             super::quic::QuicAvailabilityWatch::disabled,
             super::quic::QuicEndpoint::availability,
         );
         #[cfg(test)]
         let test_quic_endpoint = quic_endpoint.clone();
         let local_key = keypair.public().clone();
-        // The endpoint's accept loop runs from the start, registered with
-        // the node's monitor. Its allow-set is empty until an upgrade allows
-        // a peer. The upgrades' router consumes its queue.
-        let quic_attempts = quic_endpoint
-            .as_ref()
+        let native_rate =
+            super::quic::config::QuicRateLimit::new(bandwidth_limit, global_bandwidth.clone());
+        // A node that does not exit for its supervisor when its endpoint dies
+        // rebuilds it in process, when that is on (`quic::rebuild`; dark).
+        // Its connector and the node then read the node's own view of the
+        // endpoint, which goes `Up` again after a rebuild; every other node
+        // reads the endpoint's own availability, as before.
+        let rebuild = rebuild_endpoint
             .zip(task_registrar.as_ref())
-            .and_then(|(endpoint, registrar)| {
-                let (attempts, attempts_rx) = mpsc::channel(super::quic::config::MAX_INCOMING);
-                let started = endpoint.spawn_accept_loop(registrar, attempts);
-                #[cfg(any(test, feature = "testing"))]
-                if started {
-                    super::in_memory_socket::record_quic_accept_loop(socket_addr);
-                }
-                started.then_some(attempts_rx)
+            .filter(|_| endpoint_availability.get() != super::quic::QuicAvailability::Disabled)
+            .filter(|_| {
+                super::quic::rebuild::enabled_at(
+                    super::quic::liveness::gateway_quic_restarts(is_gateway),
+                    socket_addr,
+                )
             });
-
-        let time_source = RealTime::new();
-        let quic_upgrades = build_quic_upgrades(
-            quic_endpoint.as_ref(),
-            quic_policy,
-            task_registrar.as_ref(),
-            local_key,
-            socket_addr,
-            &time_source,
-        );
-        // With upgrades the router takes the queue; without them the listener
-        // holds it, so the accept loop still has a live consumer.
-        let quic_attempts = match (&quic_upgrades, task_registrar.as_ref(), quic_attempts) {
-            (Some(upgrades), Some(registrar), Some(attempts)) => {
-                upgrades.spawn_attempt_router(registrar, attempts);
-                None
-            }
-            (_, _, attempts) => attempts,
+        // The endpoint's accept loop and router are registered with the
+        // node's monitor (`start_quic_stack`), or, on a node that rebuilds
+        // its endpoint, handed to the rebuild loop, which owns them as it
+        // owns a rebuilt endpoint's: one that ends as the endpoint dies (a
+        // quinn driver panic poisons quinn's lock for every task that still
+        // reaches it, #6184) is that death, which the loop repairs, not a
+        // failure that ends the node.
+        let mut first_tasks = Vec::new();
+        let mut keep_for_rebuild = |name: &'static str, handle: tokio::task::JoinHandle<()>| {
+            first_tasks.push((name, handle))
         };
-        let upgrade_site =
-            super::quic::upgrade::driver::UpgradeSite::new(quic_upgrades.as_ref(), socket_addr);
+        // Gateway joins completed over QUIC reach the node beside the UDP
+        // listener's new connections (#5940, phase B). Every stack on this
+        // listener, the first and each rebuilt one, hands its joins here.
+        let (join_handoff, native_joins) = if quic_endpoint.is_some() {
+            let (to_node, native_joins) = mpsc::channel(NATIVE_JOIN_HANDOFF);
+            // A simulation can stand in for a release without the hand-off,
+            // which closes every completed join after its Hello.
+            #[cfg(any(test, feature = "testing"))]
+            let to_node = (!super::in_memory_socket::gateway_closes_native_joins(socket_addr))
+                .then_some(to_node);
+            #[cfg(not(any(test, feature = "testing")))]
+            let to_node = Some(to_node);
+            (to_node, Some(native_joins))
+        } else {
+            (None, None)
+        };
+        let mut register_with_monitor = task_registrar.clone().map(|registrar| {
+            move |name: &'static str, handle: tokio::task::JoinHandle<()>| {
+                registrar.register(name, handle)
+            }
+        });
+        let register: Option<RegisterTask<'_>> = if rebuild.is_some() {
+            Some(&mut keep_for_rebuild)
+        } else {
+            register_with_monitor
+                .as_mut()
+                .map(|register| register as RegisterTask<'_>)
+        };
+        let quic_stack = quic_endpoint.map(|endpoint| {
+            start_quic_stack(
+                endpoint,
+                register,
+                quic_policy,
+                None,
+                local_key.clone(),
+                socket_addr,
+                native_rate.clone(),
+                join_handoff.clone(),
+                true,
+            )
+        });
+        let upgrade_site = super::quic::upgrade::driver::UpgradeSite::new(
+            quic_stack
+                .as_ref()
+                .and_then(|stack| stack.upgrades.as_ref()),
+            socket_addr,
+        );
+        let quic_stack: QuicStackSlot = Arc::new(parking_lot::Mutex::new(quic_stack));
+        let (quic_availability, quic_rebuild_stop) = match rebuild {
+            Some((factory, registrar)) => {
+                let (node, availability) =
+                    super::quic::QuicAvailabilityWatch::settable(endpoint_availability.get());
+                let (stop, stopped) = oneshot::channel();
+                spawn_endpoint_rebuild(
+                    registrar,
+                    factory,
+                    Arc::downgrade(&quic_stack),
+                    upgrade_site.clone(),
+                    endpoint_availability,
+                    first_tasks,
+                    node,
+                    stopped,
+                    StackInputs {
+                        policy: quic_policy,
+                        local_key: local_key.clone(),
+                        socket_addr,
+                        native_rate,
+                        join_handoff,
+                    },
+                );
+                (availability, Some(stop))
+            }
+            None => (endpoint_availability, None),
+        };
+        let time_source = RealTime::new();
+        let egress_cap = socket.egress_cap_handle();
         let transport = UdpPacketsListener {
+            accepted_keys: AcceptedKeys::default(),
             is_gateway,
             socket_listener: socket,
             this_peer_keypair: keypair,
@@ -659,14 +1498,19 @@ impl<S: Socket> OutboundConnectionHandler<S> {
                 time_source.clone(),
                 get_socket_virtual_time(&socket_addr),
             ),
+            legacy_responder: legacy_responder::build(
+                time_source.clone(),
+                legacy_responder_override,
+            ),
             time_source,
             congestion_config: Some(congestion_config.unwrap_or_default()),
             ack_version_floor_override,
             advertised_version: advertised_version_override
                 .map_or(PROTOC_VERSION, version_cmp::encode_version),
-            _quic_endpoint: quic_endpoint,
-            _quic_attempts: quic_attempts,
-            _quic_upgrades: quic_upgrades,
+            #[cfg(test)]
+            quic_stack_for_test: Arc::downgrade(&quic_stack),
+            _quic_rebuild_stop: quic_rebuild_stop,
+            _quic_stack: quic_stack,
             upgrade_site: upgrade_site.clone(),
         };
         let connection_handler = OutboundConnectionHandler {
@@ -674,10 +1518,20 @@ impl<S: Socket> OutboundConnectionHandler<S> {
             expected_non_gateway,
             quic_availability,
             upgrade_site,
+            egress_cap,
             #[cfg(test)]
             quic_endpoint: test_quic_endpoint,
+            #[cfg(test)]
+            quic_stack: transport.quic_stack_for_test.clone(),
         };
-        (transport, connection_handler, new_connection_notifier)
+        (
+            transport,
+            connection_handler,
+            InboundConnectionHandler {
+                new_connection_notifier,
+                native_joins,
+            },
+        )
     }
 
     #[cfg(any(test, feature = "bench"))]
@@ -712,7 +1566,7 @@ impl<S: Socket> OutboundConnectionHandler<S> {
         bandwidth_limit: Option<usize>,
         ack_version_floor_override: Option<(u8, u8, u16)>,
     ) -> Result<(Self, mpsc::Receiver<PeerConnection<S>>), TransportError> {
-        let (handler, receiver, _listen_handle) = Self::config_listener(
+        let (handler, inbound, _listen_handle) = Self::config_listener(
             socket,
             keypair,
             is_gateway,
@@ -723,8 +1577,10 @@ impl<S: Socket> OutboundConnectionHandler<S> {
                 ..UdpTransportConfig::default()
             },
             None,
+            None,
         )?;
-        Ok((handler, receiver))
+        // No QUIC endpoint here (`None` above), so no native joins.
+        Ok((handler, inbound.new_connection_notifier))
     }
 
     /// Connect with no node-level origin (tests, benchmarks); the attempt
@@ -835,6 +1691,26 @@ impl<S: Socket> super::OutboundConnector for OutboundConnectionHandler<S> {
             pending
         })
     }
+
+    fn connect_native(&self, dial: super::NativeDial) -> super::boundary::NativeConnectFuture<'_> {
+        let upgrades = self.upgrade_site.upgrades();
+        Box::pin(async move {
+            let Some(upgrades) = upgrades else {
+                // A gateway join is counted by its caller, not here.
+                if !dial.join {
+                    super::TRANSPORT_METRICS.record_connect_native_setup(
+                        super::NativeSetupOutcome::Unavailable,
+                        dial.addr,
+                    );
+                }
+                return Err(super::NativeSetupOutcome::Unavailable);
+            };
+            upgrades
+                .setup_native(dial)
+                .await
+                .map(|conn| Box::new(conn) as Box<dyn super::PeerConnectionApi>)
+        })
+    }
 }
 
 /// The UDP transport's expected-inbound IP set, shared with the outbound
@@ -903,7 +1779,8 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         let (new_connection_sender, new_connection_notifier) = mpsc::channel(10);
         let expected_non_gateway = Arc::new(DashSet::new());
 
-        let transport = UdpPacketsListener {
+        let mut transport = UdpPacketsListener {
+            accepted_keys: AcceptedKeys::default(),
             is_gateway,
             socket_listener: socket,
             this_peer_keypair: keypair,
@@ -921,9 +1798,11 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             // This listener's `time_source` is already VirtualTime, so the admission
             // clock needs no override.
             gw_rate_limiter: GatewayConnectionRateLimiter::new(time_source.clone(), None),
-            _quic_endpoint: None,
-            _quic_attempts: None,
-            _quic_upgrades: None,
+            legacy_responder: legacy_responder::build(time_source.clone(), None),
+            #[cfg(test)]
+            quic_stack_for_test: std::sync::Weak::new(),
+            _quic_rebuild_stop: None,
+            _quic_stack: Default::default(),
             upgrade_site: Default::default(),
             time_source,
             congestion_config,
@@ -937,8 +1816,11 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
             expected_non_gateway,
             quic_availability: super::quic::QuicAvailabilityWatch::disabled(),
             upgrade_site: Default::default(),
+            egress_cap: None,
             #[cfg(test)]
             quic_endpoint: None,
+            #[cfg(test)]
+            quic_stack: std::sync::Weak::new(),
         };
 
         // Packets are now sent directly to socket from each connection,
@@ -946,14 +1828,8 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
         // Per-connection rate limiting is handled by TokenBucket and LEDBAT in RemoteConnection.
         // Note: In test/bench code, the listen handle is intentionally dropped by callers
         // since mock sockets manage their own lifetimes.
-        let _listen_handle = GlobalExecutor::spawn(RANDOM_U64.scope(
-            {
-                let seed = GlobalRng::random_u64();
-                let mut rng = StdRng::seed_from_u64(seed);
-                rng.random()
-            },
-            transport.listen(),
-        ));
+        transport.accepted_keys = AcceptedKeys::for_new_listener();
+        let _listen_handle = GlobalExecutor::spawn(transport.listen());
 
         Ok((connection_handler, new_connection_notifier))
     }
@@ -1062,6 +1938,8 @@ impl<S: Socket> OutboundConnectionHandler<S, crate::simulation::VirtualTime> {
 /// Handles UDP transport internally.
 struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     socket_listener: Arc<S>,
+    /// Source of the inbound session key for each accepted intro.
+    accepted_keys: AcceptedKeys,
     /// Unified state manager for all remote connections.
     /// Ensures atomic state transitions during connection lifecycle
     /// (handshake → established → closed) to prevent race conditions.
@@ -1100,6 +1978,9 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     /// Ramps up connection acceptance rate to prevent thundering herd.
     /// Only active when `is_gateway` is true.
     gw_rate_limiter: GatewayConnectionRateLimiter<T>,
+    /// The stateless reply to a legacy intro, which replaces the gateway
+    /// handshake when present. `None` (the handshake runs) until D-8.
+    legacy_responder: Option<legacy_responder::LegacyResponder<T>>,
     /// Test-only override for [`version_cmp::GATEWAY_ACK_VERSION_MIN_VERSION`]
     /// (#5161). `None` in production, where the real floor applies.
     ///
@@ -1116,20 +1997,18 @@ struct UdpPacketsListener<S = UdpSocket, T: TimeSource = RealTime> {
     /// (`UdpTransportConfig::advertised_version_override`). Compatibility
     /// checks still use `PROTOC_VERSION`.
     advertised_version: [u8; 8],
-    /// The QUIC endpoint on this listener's socket, when `transport-quic`
-    /// is on. Held here so it lives as long as the listener reading the
-    /// socket that feeds it. Its allow-set is empty until an upgrade allows a
-    /// peer (#5940).
-    _quic_endpoint: Option<super::quic::QuicEndpoint>,
-    /// The connection attempts the endpoint's accept loop hands on, when it
-    /// runs (`UdpTransportConfig::task_registrar` was set) and the node has no
-    /// upgrades to route them to (`_quic_upgrades`): nothing allows a peer then,
-    /// so no attempt is handed on. Each queued attempt would keep quinn's endpoint
-    /// alive until drained or dropped.
-    _quic_attempts: Option<mpsc::Receiver<super::quic::QuicIncoming>>,
-    /// The node's upgrades. Holds an endpoint share, and every connection holds
-    /// these while it lives; the router and `upgrade_site` hold them weakly.
-    _quic_upgrades: Option<Arc<super::quic::upgrade::driver::QuicUpgrades>>,
+    /// Stops the endpoint rebuild loop (`quic::rebuild`) when dropped, with
+    /// the listener. `None` when the node does not rebuild its endpoint.
+    _quic_rebuild_stop: Option<oneshot::Sender<()>>,
+    /// The QUIC endpoint on this listener's socket and what runs on it, when
+    /// `transport-quic` is on ([`QuicStack`]). Held here so it lives as long
+    /// as the listener reading the socket that feeds it; a node that
+    /// rebuilds its endpoint swaps a new stack in (the rebuild loop holds
+    /// this weakly).
+    _quic_stack: QuicStackSlot,
+    /// The same, for tests to reach the current endpoint.
+    #[cfg(test)]
+    quic_stack_for_test: std::sync::Weak<parking_lot::Mutex<Option<QuicStack>>>,
     /// How a new connection joins the upgrades.
     upgrade_site: super::quic::upgrade::driver::UpgradeSite,
 }
@@ -1533,6 +2412,10 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
     }
 
     /// Mark connection as closed. Only established connections enter the grace period.
+    #[allow(
+        clippy::collapsible_match,
+        reason = "the suggested match guard would move `result_sender` out of the pattern"
+    )]
     fn mark_closed(&mut self, addr: &SocketAddr) {
         match self.states.remove(addr) {
             Some(ConnectionState::Established { .. }) => {
@@ -1553,6 +2436,16 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Remove a `RecentlyClosed` entry so the address can start a new handshake.
+    fn remove_recently_closed(&mut self, addr: &SocketAddr) {
+        if matches!(
+            self.states.get(addr),
+            Some(ConnectionState::RecentlyClosed { .. })
+        ) {
+            self.states.remove(addr);
         }
     }
 
@@ -1623,16 +2516,33 @@ impl<S, T: TimeSource> ConnectionStateManager<S, T> {
         }
     }
 
-    /// Clean up expired RecentlyClosed states and rate limit entries.
+    /// Clean up expired RecentlyClosed states and rate limit entries, and
+    /// move Established states whose connection has ended to RecentlyClosed.
+    ///
+    /// An `Established` entry is only replaced when the same address sends
+    /// again, so one whose `PeerConnection` is gone (receiver dropped, sender
+    /// closed) would otherwise hold its inbound channel buffer until process
+    /// exit. Replacing it with `RecentlyClosed` frees the buffer at once, keeps
+    /// the drain window for late packets of the old session (as `mark_closed`
+    /// does), and the next sweep removes the entry.
     fn cleanup_expired(&mut self) {
         let now = self.time_source.now_nanos();
 
-        self.states.retain(|_, state| {
-            if let ConnectionState::RecentlyClosed { closed_at_nanos } = state {
+        self.states.retain(|_, state| match state {
+            ConnectionState::RecentlyClosed { closed_at_nanos } => {
                 now.saturating_sub(*closed_at_nanos) < RECENTLY_CLOSED_DURATION.as_nanos() as u64
-            } else {
+            }
+            ConnectionState::Established {
+                inbound_packet_sender,
+            } => {
+                if inbound_packet_sender.is_closed() {
+                    *state = ConnectionState::RecentlyClosed {
+                        closed_at_nanos: now,
+                    };
+                }
                 true
             }
+            ConnectionState::GatewayHandshake { .. } | ConnectionState::NatTraversal { .. } => true,
         });
 
         self.last_asym_attempt.retain(|_, last_attempt_nanos| {
@@ -1753,9 +2663,6 @@ impl<S, T: TimeSource> Drop for UdpPacketsListener<S, T> {
     fn drop(&mut self) {
         tracing::info!(%self.this_addr, "Dropping UdpPacketsListener");
     }
-}
-task_local! {
-    static RANDOM_U64: [u8; 8];
 }
 
 /// The amount of times to retry NAT traversal before giving up. It should be sufficient
@@ -1884,31 +2791,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                         // an existing NAT hole). Tearing down the stale session
                                         // lets the new handshake proceed. Rate-limited to 1/sec per
                                         // IP to prevent asymmetric decryption DoS.
-                                        let is_new_identity = if packet_data.is_intro_packet() {
-                                            if self.connections.is_rate_limited(&remote_addr) {
-                                                false
-                                            } else {
-                                                self.connections.record_asym_attempt(remote_addr);
-                                                match packet_data.try_decrypt_asym(&self.this_peer_keypair.secret) {
-                                                    Ok(decrypted) => {
-                                                        let decrypted_data = decrypted.data();
-                                                        let proto_len = PROTOC_VERSION.len();
-                                                        if decrypted_data.len() >= proto_len + 16 {
-                                                            decrypted_data[..proto_len].try_into().ok()
-                                                                .map(|remote_ver: [u8; 8]| {
-                                                                    version_cmp::is_compatible(&PROTOC_VERSION, &remote_ver).is_ok()
-                                                                })
-                                                                .unwrap_or(false)
-                                                        } else {
-                                                            false
-                                                        }
-                                                    }
-                                                    Err(_) => false,
-                                                }
-                                            }
-                                        } else {
-                                            false
-                                        };
+                                        let is_new_identity = self.is_restart_intro(remote_addr, &packet_data);
 
                                         if is_new_identity {
                                             tracing::info!(
@@ -1925,16 +2808,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                                 // This lets the restarted peer reconnect directly
                                                 // via an existing NAT hole without full gateway
                                                 // re-bootstrap.
-                                                let inbound_key_bytes = key_from_addr(&remote_addr);
-                                                let (gw_ongoing_connection, packets_sender) =
-                                                    self.gateway_connection(packet_data, remote_addr, inbound_key_bytes);
-                                                if self.connections.start_gateway_handshake(remote_addr, packets_sender) {
-                                                    let task = GlobalExecutor::spawn(gw_ongoing_connection
-                                                        .instrument(tracing::span!(tracing::Level::DEBUG, "reconnect_accept"))
-                                                        .map_err(move |error| {
-                                                            tracing::debug!(peer_addr = %remote_addr, error = %error, "Reconnect accept error");
-                                                            (error, remote_addr)
-                                                        }));
+                                                if let Some(task) = self.accept_restarted_peer(packet_data, remote_addr) {
                                                     gw_connection_tasks.push(task);
                                                 }
                                                 continue;
@@ -2019,6 +2893,29 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                     }
 
                                     ConnectionState::RecentlyClosed { .. } => {
+                                        if !self.is_gateway
+                                            && self.is_restart_intro(remote_addr, &packet_data)
+                                        {
+                                            // The peer restarted after the session ended
+                                            // (the closed `Established` entry was swept to
+                                            // here). Accept it exactly as when the old
+                                            // session was still `Established`, so a
+                                            // reconnect through the existing NAT hole keeps
+                                            // working. Bounded: the entry is removed by the
+                                            // first sweep after `RECENTLY_CLOSED_DURATION`
+                                            // has passed (sweeps run every
+                                            // `RATE_LIMIT_CLEANUP_INTERVAL`).
+                                            tracing::info!(
+                                                peer_addr = %remote_addr,
+                                                "Detected peer restart (new intro on recently closed connection). Resetting session."
+                                            );
+                                            self.connections.clear_rate_limit(&remote_addr);
+                                            self.connections.remove_recently_closed(&remote_addr);
+                                            if let Some(task) = self.accept_restarted_peer(packet_data, remote_addr) {
+                                                gw_connection_tasks.push(task);
+                                            }
+                                            continue;
+                                        }
                                         if !packet_data.is_intro_packet() || !self.is_gateway {
                                             tracing::trace!(peer_addr = %remote_addr, "Dropping packet for recently closed connection");
                                             continue;
@@ -2030,6 +2927,10 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
 
                             // Gateway intro packet handling
                             if self.is_gateway {
+                                if self.legacy_responder.is_some() && packet_data.is_intro_packet() {
+                                    self.answer_legacy_intro(&packet_data, remote_addr);
+                                    continue;
+                                }
                                 if self.connections.has_gateway_handshake(&remote_addr) {
                                     tracing::debug!(peer_addr = %remote_addr, "Gateway connection already in progress");
                                     continue;
@@ -2070,7 +2971,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
 
                                 self.connections.record_asym_attempt(remote_addr);
 
-                                let inbound_key_bytes = key_from_addr(&remote_addr);
+                                let Some(inbound_key_bytes) = self.accepted_keys.next() else {
+                                    continue;
+                                };
                                 let (gw_ongoing_connection, packets_sender) = self.gateway_connection(packet_data, remote_addr, inbound_key_bytes);
                                 if !self.connections.start_gateway_handshake(remote_addr, packets_sender) {
                                     continue; // State transition failed (e.g., RecentlyClosed still draining)
@@ -2178,6 +3081,18 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                             let remote_addr = outbound_remote_conn.remote_addr;
 
                             if self.connections.complete_gateway_handshake(remote_addr, inbound_remote_connection.inbound_packet_sender) {
+                                // `join_versions` (#5940): count the join here, where
+                                // the joiner has proved it holds the session key, never
+                                // at intro receipt (an intro is spoofable). Gateways
+                                // only: a non-gateway also completes this handshake when
+                                // it accepts a restarted peer's intro.
+                                if self.is_gateway {
+                                    super::join_versions::record_gateway_join(
+                                        self.this_addr,
+                                        super::join_versions::JoinTransport::LegacyIntro,
+                                        outbound_remote_conn.remote_protoc_version,
+                                    );
+                                }
                                 if self.new_connection_notifier
                                     .send(PeerConnection::new(outbound_remote_conn).with_upgrade_site(&self.upgrade_site))
                                     .await
@@ -2192,7 +3107,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                         // Failed gateway connection
                         Err((error, remote_addr)) => {
                             tracing::info!(error = %error, peer_addr = %remote_addr, "Failed to establish gateway connection");
-                            if matches!(error, TransportError::ProtocolVersionMismatch { .. }) {
+                            if matches!(
+                                error,
+                                TransportError::ProtocolVersionMismatch { .. }
+                                    | TransportError::PeerVersionOutdated { .. }
+                            ) {
                                 outdated_peer.insert(remote_addr, self.time_source.now_nanos());
                             }
                             self.connections.fail_gateway_handshake(&remote_addr);
@@ -2269,12 +3188,13 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 &crate::transport::TRANSPORT_METRICS,
                             );
                             match &error {
-                                TransportError::ProtocolVersionMismatch { .. } => {
+                                TransportError::ProtocolVersionMismatch { .. }
+                                | TransportError::PeerVersionOutdated { .. } => {
                                     tracing::warn!(%error);
                                     crate::transport::TRANSPORT_METRICS
                                         .record_nat_traversal_failed_version();
                                 }
-                                TransportError::ChannelClosed | TransportError::ConnectionClosed(_) | TransportError::ConnectionEstablishmentFailure { .. } | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) | TransportError::OutboundStreamFailed(_) | TransportError::OutboundStreamInvalidLength(..) | TransportError::Udp(UdpError(UdpErrorKind::IO(_))) | TransportError::Other(_) | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_))) | TransportError::Udp(UdpError(UdpErrorKind::Serialization(_))) | TransportError::Quic(_) => {
+                                TransportError::ChannelClosed | TransportError::ConnectionClosed(_) | TransportError::ConnectionEstablishmentFailure { .. } | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) | TransportError::OutboundStreamFailed(_) | TransportError::OutboundStreamInvalidLength(..) | TransportError::SendQueueFull(_) | TransportError::Udp(UdpError(UdpErrorKind::IO(_))) | TransportError::Other(_) | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_))) | TransportError::Udp(UdpError(UdpErrorKind::Serialization(_))) | TransportError::Quic(_) => {
                                     tracing::error!(error = %error, peer_addr = %remote_addr, "Failed NAT traversal");
                                     crate::transport::TRANSPORT_METRICS
                                         .record_nat_traversal_failed_error();
@@ -2354,6 +3274,102 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                     let outdated_cutoff = now_nanos.saturating_sub(OUTDATED_PEER_EXPIRY.as_nanos() as u64);
                     outdated_peer.retain(|_, timestamp| *timestamp > outdated_cutoff);
                 }
+            }
+        }
+    }
+
+    /// True if `packet_data` is a valid intro from a peer we hold (or just
+    /// held) a session with, which means the peer restarted and is
+    /// reconnecting, possibly through an existing NAT hole. Rate-limited to one
+    /// asymmetric decryption per second per IP.
+    fn is_restart_intro(
+        &mut self,
+        remote_addr: SocketAddr,
+        packet_data: &PacketData<UnknownEncryption>,
+    ) -> bool {
+        if !packet_data.is_intro_packet() || self.connections.is_rate_limited(&remote_addr) {
+            return false;
+        }
+        self.connections.record_asym_attempt(remote_addr);
+        match packet_data.try_decrypt_asym(&self.this_peer_keypair.secret) {
+            Ok(decrypted) => {
+                let decrypted_data = decrypted.data();
+                let proto_len = PROTOC_VERSION.len();
+                decrypted_data.len() >= proto_len + 16
+                    && decrypted_data[..proto_len]
+                        .try_into()
+                        .ok()
+                        .map(|remote_ver: [u8; 8]| {
+                            version_cmp::is_compatible(&PROTOC_VERSION, &remote_ver).is_ok()
+                        })
+                        .unwrap_or(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Non-gateway: accept a restarted peer's intro with a server-side
+    /// handshake (as a gateway would), so it can reconnect directly through an
+    /// existing NAT hole without a full gateway re-bootstrap. Returns the
+    /// handshake task for the caller to track.
+    #[allow(clippy::type_complexity)]
+    fn accept_restarted_peer(
+        &mut self,
+        packet_data: PacketData<UnknownEncryption>,
+        remote_addr: SocketAddr,
+    ) -> Option<
+        tokio::task::JoinHandle<
+            Result<(RemoteConnection<S, T>, InboundRemoteConnection), (TransportError, SocketAddr)>,
+        >,
+    > {
+        let inbound_key_bytes = self.accepted_keys.next()?;
+        let (gw_ongoing_connection, packets_sender) =
+            self.gateway_connection(packet_data, remote_addr, inbound_key_bytes);
+        if !self
+            .connections
+            .start_gateway_handshake(remote_addr, packets_sender)
+        {
+            return None;
+        }
+        Some(GlobalExecutor::spawn(
+            gw_ongoing_connection
+                .instrument(tracing::span!(tracing::Level::DEBUG, "reconnect_accept"))
+                .map_err(move |error| {
+                    tracing::debug!(peer_addr = %remote_addr, error = %error, "Reconnect accept error");
+                    (error, remote_addr)
+                }),
+        ))
+    }
+
+    /// Answer a legacy intro without a handshake (see `legacy_responder`).
+    /// The reply is sent from its own task so the listener loop never waits on
+    /// the socket; it is bounded by the responder's global bucket.
+    fn answer_legacy_intro(
+        &mut self,
+        packet_data: &PacketData<UnknownEncryption>,
+        remote_addr: SocketAddr,
+    ) {
+        let Some(responder) = self.legacy_responder.as_mut() else {
+            return;
+        };
+        match responder.respond(&self.this_peer_keypair.secret, packet_data.data()) {
+            legacy_responder::Outcome::RateLimited => {
+                tracing::trace!(peer_addr = %remote_addr, "Legacy intro dropped: responder rate limit");
+            }
+            legacy_responder::Outcome::Invalid => {
+                tracing::trace!(peer_addr = %remote_addr, "Legacy intro dropped: not a valid intro");
+            }
+            legacy_responder::Outcome::Reply(packet) => {
+                let socket = self.socket_listener.clone();
+                GlobalExecutor::spawn(async move {
+                    if let Err(err) = socket.send_to(&packet.prepared_send(), remote_addr).await {
+                        tracing::debug!(
+                            peer_addr = %remote_addr,
+                            error = %err,
+                            "Failed to send legacy intro reply"
+                        );
+                    }
+                });
             }
         }
     }
@@ -2553,7 +3569,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             let initial_rate = initial_paced_rate(
                 global_bandwidth
                     .as_ref()
-                    .map(|global| global.register_connection()),
+                    .and_then(|global| global.register_connection_effective()),
                 bandwidth_limit,
                 congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
             );
@@ -2745,9 +3761,11 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
             let start_time_nanos = time_source.now_nanos();
             let overall_deadline = NAT_TRAVERSAL_DEADLINE;
 
-            // Generate symmetric key using GlobalRng for deterministic simulation
-            let mut inbound_sym_key_bytes = [0u8; 16];
-            GlobalRng::fill_bytes(&mut inbound_sym_key_bytes);
+            let inbound_sym_key_bytes = new_inbound_key().ok_or_else(|| {
+                TransportError::ConnectionEstablishmentFailure {
+                    cause: "no entropy for the session key".into(),
+                }
+            })?;
             let inbound_sym_key = Aes128Gcm::new(&inbound_sym_key_bytes.into());
 
             let mut outbound_sym_key: Option<Aes128Gcm> = None;
@@ -2988,9 +4006,9 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                             // (`initial_paced_rate`), to avoid an initial
                                             // burst. See #3702.
                                             let initial_rate = initial_paced_rate(
-                                                global_bandwidth
-                                                    .as_ref()
-                                                    .map(|global| global.register_connection()),
+                                                global_bandwidth.as_ref().and_then(|global| {
+                                                    global.register_connection_effective()
+                                                }),
                                                 bandwidth_limit,
                                                 congestion_controller
                                                     .current_rate(TOKEN_BUCKET_WINDOW),
@@ -3182,7 +4200,7 @@ impl<S: Socket, T: TimeSource> UdpPacketsListener<S, T> {
                                 let initial_rate = initial_paced_rate(
                                     global_bandwidth
                                         .as_ref()
-                                        .map(|global| global.register_connection()),
+                                        .and_then(|global| global.register_connection_effective()),
                                     bandwidth_limit,
                                     congestion_controller.current_rate(TOKEN_BUCKET_WINDOW),
                                 );
@@ -3382,13 +4400,15 @@ fn classify_nat_failure(
         return NatFailureKind::VersionIncompatible;
     }
     match error {
-        TransportError::ProtocolVersionMismatch { .. } => NatFailureKind::VersionIncompatible,
+        TransportError::ProtocolVersionMismatch { .. }
+        | TransportError::PeerVersionOutdated { .. } => NatFailureKind::VersionIncompatible,
         TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..))) => NatFailureKind::SendError,
         TransportError::ChannelClosed
         | TransportError::ConnectionClosed(_)
         | TransportError::ConnectionEstablishmentFailure { .. }
         | TransportError::OutboundStreamFailed(_)
         | TransportError::OutboundStreamInvalidLength(..)
+        | TransportError::SendQueueFull(_)
         | TransportError::Udp(UdpError(UdpErrorKind::IO(_)))
         | TransportError::Other(_)
         | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_)))
@@ -3657,6 +4677,13 @@ fn ack_ok_parts(
 fn handle_ack_connection_error(err: Cow<'static, str>) -> TransportError {
     if let Some(expected) = err.split("expected version").nth(1) {
         let remote_version_str = expected.trim();
+        // The version is echoed in logs and in a suggested install command,
+        // so only a well-formed version is ever carried forward.
+        if remote_version_str.len() > 64 || semver::Version::parse(remote_version_str).is_err() {
+            return TransportError::ConnectionEstablishmentFailure {
+                cause: Cow::Borrowed("remote reported an unrecognised protocol version"),
+            };
+        }
         // Check if this old peer's rejection actually means we need to update.
         // Old peers do strict exact-match. If they're compatible with our range
         // but just don't support range-checking, we should NOT self-update.
@@ -3666,11 +4693,12 @@ fn handle_ack_connection_error(err: Cow<'static, str>) -> TransportError {
         ) {
             tracing::info!(
                 remote_version = remote_version_str,
-                "Old peer rejected us (strict match) but is within our compatible range — not triggering self-update"
+                "Old peer rejected us (strict match) but is not newer than us — not triggering self-update"
             );
-            return TransportError::ProtocolVersionMismatch {
-                expected: remote_version_str.to_string(),
-                actual: PCK_VERSION.to_string(),
+            // The remote is the one that is out of date: record it as such so
+            // the dashboard never tells the user to install the remote's version.
+            return TransportError::PeerVersionOutdated {
+                peer_version: remote_version_str.to_string(),
             };
         }
         // Remote is genuinely newer — signal version mismatch
@@ -3680,7 +4708,13 @@ fn handle_ack_connection_error(err: Cow<'static, str>) -> TransportError {
             actual: PCK_VERSION.to_string(),
         }
     } else {
-        TransportError::ConnectionEstablishmentFailure { cause: err }
+        // Peer text is logged and displayed, so keep only a bounded prefix.
+        let cause = if err.chars().count() > 64 {
+            Cow::Owned(err.chars().take(64).collect::<String>())
+        } else {
+            err
+        };
+        TransportError::ConnectionEstablishmentFailure { cause }
     }
 }
 
@@ -3715,33 +4749,150 @@ fn split_asym_intro_payload(data: &[u8]) -> Option<([u8; 8], [u8; ASYM_INTRO_SYM
     Some((protoc_bytes, key_bytes))
 }
 
-fn key_from_addr(addr: &SocketAddr) -> [u8; 16] {
-    let current_time = chrono::Utc::now();
-    let mut hasher = blake3::Hasher::new();
-    match addr {
-        SocketAddr::V4(v4) => {
-            hasher.update(&v4.ip().octets());
-            hasher.update(&v4.port().to_le_bytes());
-        }
-        SocketAddr::V6(v6) => {
-            hasher.update(&v6.ip().octets());
-            hasher.update(&v6.port().to_le_bytes());
+/// Fresh random inbound session key for one handshake. This is AEAD key
+/// material, so it comes from the OS entropy pool (`OsRng`, the cryptographic
+/// exception in `.claude/rules/code-style.md`): a seeded `GlobalRng` is known
+/// to anyone who reads a test's seed. Only a run that has seeded `GlobalRng`
+/// (the deterministic simulation harness) draws from it, so simulations stay
+/// reproducible. Called once per handshake, never per packet.
+///
+/// Returns `None` if the OS entropy source fails, so the caller drops that one
+/// handshake instead of panicking the listener loop.
+fn new_inbound_key() -> Option<[u8; 16]> {
+    new_key_with(|key| GlobalRng::fill_bytes(key))
+}
+
+/// Source of the inbound session key for each handshake a listener accepts
+/// from a remote's intro (the gateway path and the restart path).
+///
+/// Under a seeded simulation the key comes from a side stream of the seed
+/// keyed by `(base, count)`. `base` is the one value the listener takes from
+/// the main seeded stream when it starts (the draw the listener has always
+/// taken at that point), so accepting handshakes consumes nothing further
+/// from the main stream: the number of intros a node accepts depends on
+/// timing, and drawing from the main stream per handshake would shift every
+/// later seeded choice in the run. The count is per listener, so the same
+/// seed gives the same keys on any thread and in any run. Unseeded, keys come
+/// from the OS entropy pool.
+#[derive(Default)]
+struct AcceptedKeys {
+    base: u64,
+    count: u64,
+}
+
+impl AcceptedKeys {
+    fn for_new_listener() -> Self {
+        Self {
+            base: GlobalRng::random_u64(),
+            count: 0,
         }
     }
-    hasher.update(
-        current_time
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp()
-            .to_le_bytes()
-            .as_ref(),
-    );
-    RANDOM_U64.with(|&random_value| {
-        hasher.update(random_value.as_ref());
-    });
-    hasher.finalize().as_bytes()[..16].try_into().unwrap()
+
+    /// A remote can trigger a draw only with an intro that passes the per-IP
+    /// intro throttle (gateway path) or the restart-intro rate limit (restart
+    /// path), so the draw rate a remote controls is bounded by those.
+    fn next(&mut self) -> Option<[u8; 16]> {
+        let stream = self
+            .base
+            .wrapping_add(self.count.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        self.count = self.count.wrapping_add(1);
+        new_key_with(|key| GlobalRng::with_side_stream(stream, || GlobalRng::fill_bytes(key)))
+    }
+}
+
+/// OS entropy when `GlobalRng` is unseeded, otherwise `seeded_draw`.
+fn new_key_with(seeded_draw: impl FnOnce(&mut [u8; 16])) -> Option<[u8; 16]> {
+    let mut key = [0u8; 16];
+    if GlobalRng::is_seeded() {
+        seeded_draw(&mut key);
+    } else {
+        use chacha20poly1305::aead::{OsRng, rand_core::RngCore};
+        if let Err(error) = OsRng.try_fill_bytes(&mut key) {
+            tracing::warn!(%error, "OS entropy unavailable; dropping this handshake");
+            return None;
+        }
+    }
+    Some(key)
+}
+
+#[cfg(test)]
+mod inbound_key_tests {
+    use super::*;
+
+    /// Each listener takes its one main-stream draw through
+    /// `AcceptedKeys::for_new_listener()` right before it starts. Deleting
+    /// the call at either construction site silently drops that draw and
+    /// shifts every later seeded choice in a simulation run, so pin both.
+    #[test]
+    fn both_listener_construction_sites_take_the_listener_draw() {
+        let source = include_str!("connection_handler.rs");
+        let production = source
+            .split("mod inbound_key_tests")
+            .next()
+            .expect("split yields a first part");
+        // Built at run time so this test's own text does not match.
+        let call = ["accepted_keys = Accepted", "Keys::for_new_listener();"].concat();
+        assert_eq!(
+            production.matches(call.as_str()).count(),
+            2,
+            "both UdpPacketsListener construction sites must call it before spawning"
+        );
+    }
+
+    #[test]
+    fn seeded_keys_are_deterministic_for_the_seed() {
+        let first = {
+            let _seed = GlobalRng::seed_guard(7);
+            new_inbound_key().expect("seeded draw cannot fail")
+        };
+        let again = {
+            let _seed = GlobalRng::seed_guard(7);
+            new_inbound_key().expect("seeded draw cannot fail")
+        };
+        let other = {
+            let _seed = GlobalRng::seed_guard(8);
+            new_inbound_key().expect("seeded draw cannot fail")
+        };
+        assert_eq!(first, again, "the same seed must give the same key");
+        assert_ne!(first, other, "a different seed must give a different key");
+    }
+
+    #[test]
+    fn accepted_keys_leave_the_main_seeded_stream_untouched() {
+        let after_accepts = {
+            let _seed = GlobalRng::seed_guard(7);
+            let mut keys = AcceptedKeys::for_new_listener();
+            let a = keys.next().expect("seeded draw cannot fail");
+            let b = keys.next().expect("seeded draw cannot fail");
+            assert_ne!(a, b, "each accepted handshake gets its own key");
+            GlobalRng::random_u64()
+        };
+        let untouched = {
+            let _seed = GlobalRng::seed_guard(7);
+            let _ = AcceptedKeys::for_new_listener();
+            GlobalRng::random_u64()
+        };
+        assert_eq!(after_accepts, untouched);
+    }
+
+    #[test]
+    fn accepted_keys_repeat_for_a_seed_on_one_thread() {
+        let run = |seed| {
+            let _seed = GlobalRng::seed_guard(seed);
+            let mut keys = AcceptedKeys::for_new_listener();
+            [keys.next().unwrap(), keys.next().unwrap()]
+        };
+        assert_eq!(run(7), run(7), "same seed, same keys, on the same thread");
+        assert_ne!(run(7), run(8));
+    }
+
+    #[test]
+    fn unseeded_keys_differ() {
+        assert!(!GlobalRng::is_seeded());
+        let a = new_inbound_key().expect("OS entropy");
+        let b = new_inbound_key().expect("OS entropy");
+        assert_ne!(a, b);
+    }
 }
 
 pub(crate) enum ConnectionEvent<S = UdpSocket, TS: TimeSource = RealTime> {
@@ -3792,6 +4943,7 @@ struct InboundRemoteConnection {
     inbound_packet_sender: mpsc::Sender<InboundPacket>,
 }
 
+mod legacy_responder;
 mod recv_errors;
 mod stray_intro;
 mod version_cmp;
@@ -3841,9 +4993,11 @@ pub mod mock_transport {
             TransportError::ChannelClosed
             | TransportError::ConnectionClosed(_)
             | TransportError::ConnectionEstablishmentFailure { .. }
+            | TransportError::PeerVersionOutdated { .. }
             | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..)))
             | TransportError::OutboundStreamFailed(_)
             | TransportError::OutboundStreamInvalidLength(..)
+            | TransportError::SendQueueFull(_)
             | TransportError::Udp(UdpError(UdpErrorKind::IO(_)))
             | TransportError::Other(_)
             | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_)))
@@ -3853,6 +5007,51 @@ pub mod mock_transport {
             }
         }
 
+        // A refusal whose version is not a well-formed version is not carried
+        // into the mismatch error (which is rendered as an install command).
+        for bad in [
+            "expected version 1.2.3 --git https://example.invalid/x",
+            "expected version 1.2.3; echo hi",
+            "expected version <b>1.2.3</b>",
+            "expected version 1.2",
+            "expected version ",
+            "expected version 1.2.3-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let err = handle_ack_connection_error(bad.to_string().into());
+            assert!(
+                matches!(
+                    &err,
+                    TransportError::ConnectionEstablishmentFailure { cause }
+                        if !cause.contains("example.invalid") && !cause.contains("echo")
+                ),
+                "expected generic failure for {bad:?}, got {err:?}"
+            );
+        }
+
+        let ok = handle_ack_connection_error("expected version 1.2.3-rc.1+b5".to_string().into());
+        assert!(matches!(
+            &ok,
+            TransportError::ProtocolVersionMismatch { expected, .. } if expected == "1.2.3-rc.1+b5"
+        ));
+        // An OLDER peer refusing us is not a request for us to update: it must
+        // not be reported as a version mismatch (which drives the "update
+        // required" banner) and must not carry a downgrade install command.
+        let older = handle_ack_connection_error("expected version 0.2.117".to_string().into());
+        assert!(
+            matches!(
+                &older,
+                TransportError::PeerVersionOutdated { peer_version } if peer_version == "0.2.117"
+            ),
+            "older peer must not be a ProtocolVersionMismatch, got {older:?}"
+        );
+        assert!(!older.to_string().contains("cargo install"));
+        let long_other = "x".repeat(500);
+        let err = handle_ack_connection_error(long_other.into());
+        assert!(matches!(
+            &err,
+            TransportError::ConnectionEstablishmentFailure { cause } if cause.chars().count() == 64
+        ));
+
         let err_msg_no_version = "remote is using a different protocol version".to_string();
         match handle_ack_connection_error(err_msg_no_version.clone().into()) {
             TransportError::ConnectionEstablishmentFailure { cause } => {
@@ -3861,9 +5060,11 @@ pub mod mock_transport {
             TransportError::ChannelClosed
             | TransportError::ConnectionClosed(_)
             | TransportError::ProtocolVersionMismatch { .. }
+            | TransportError::PeerVersionOutdated { .. }
             | TransportError::Udp(UdpError(UdpErrorKind::SendFailed(..)))
             | TransportError::OutboundStreamFailed(_)
             | TransportError::OutboundStreamInvalidLength(..)
+            | TransportError::SendQueueFull(_)
             | TransportError::Udp(UdpError(UdpErrorKind::IO(_)))
             | TransportError::Other(_)
             | TransportError::Udp(UdpError(UdpErrorKind::PubKeyDecryptionError(_)))
@@ -3957,6 +5158,10 @@ pub mod mock_transport {
         /// this sender, so a socket started at the same address before this
         /// one is dropped (a node restarted at its address) keeps its entry.
         registered: mpsc::WeakUnboundedSender<MockDatagram>,
+        /// A node-wide egress cap, as `DemuxSocket` holds with
+        /// `total-bandwidth-limit`: unpaced sends are charged to it and paced
+        /// ones send what they took. `None` for most tests.
+        pub(crate) egress: Option<crate::transport::egress_cap::EgressCap>,
     }
 
     /// A VirtualTime sleep kept across `recv_from` calls.
@@ -4004,6 +5209,7 @@ pub mod mock_transport {
                 channels,
                 virtual_time: None,
                 link: None,
+                egress: None,
                 pending_inbound: std::sync::Mutex::new(PendingInbound::default()),
                 registered,
             }
@@ -4036,6 +5242,7 @@ pub mod mock_transport {
                 channels,
                 virtual_time: time_source,
                 link: None,
+                egress: None,
                 pending_inbound: std::sync::Mutex::new(PendingInbound::default()),
                 registered,
             }
@@ -4102,7 +5309,50 @@ pub mod mock_transport {
             }
         }
 
+        fn egress_cap(&self) -> Option<&crate::transport::egress_cap::EgressCap> {
+            self.egress.as_ref()
+        }
+
+        /// As `DemuxSocket`: the take pays for the datagram, and what it did
+        /// not use goes back.
+        async fn send_to_paced(
+            &self,
+            buf: &[u8],
+            target: SocketAddr,
+            take: crate::transport::egress_cap::EgressTake<'_>,
+        ) -> std::io::Result<usize> {
+            let sent = self.send_unmetered(buf, target).await?;
+            take.sent(sent);
+            Ok(sent)
+        }
+
+        /// Charged to the egress cap, if any, as `DemuxSocket` charges an
+        /// unpaced send.
         async fn send_to(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            let sent = self.send_unmetered(buf, target).await?;
+            if let Some(cap) = &self.egress {
+                cap.charge_unpaced(sent);
+            }
+            Ok(sent)
+        }
+
+        fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
+            let sent = if self.link.is_some() {
+                self.send_via_link(buf, target)?
+            } else {
+                let (_delay, available_at_nanos) = self.compute_delay_and_timestamp();
+                self.send_packet_internal(buf, target, available_at_nanos)?
+            };
+            if let Some(cap) = &self.egress {
+                cap.charge_unpaced(sent);
+            }
+            Ok(sent)
+        }
+    }
+
+    impl MockSocket {
+        /// A send through the link or the channels, not charged to the cap.
+        async fn send_unmetered(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
             if self.link.is_some() {
                 let result = self.send_via_link(buf, target);
                 tokio::task::yield_now().await;
@@ -4124,16 +5374,6 @@ pub mod mock_transport {
             result
         }
 
-        fn send_to_blocking(&self, buf: &[u8], target: SocketAddr) -> std::io::Result<usize> {
-            if self.link.is_some() {
-                return self.send_via_link(buf, target);
-            }
-            let (_delay, available_at_nanos) = self.compute_delay_and_timestamp();
-            self.send_packet_internal(buf, target, available_at_nanos)
-        }
-    }
-
-    impl MockSocket {
         fn pending(&self) -> std::sync::MutexGuard<'_, PendingInbound> {
             self.pending_inbound
                 .lock()
@@ -4577,6 +5817,7 @@ pub mod mock_transport {
             time_source,
             None,
             None,
+            None,
         )
         .await
     }
@@ -4596,6 +5837,7 @@ pub mod mock_transport {
         time_source: Option<crate::simulation::VirtualTime>,
         congestion_config: Option<CongestionControlConfig>,
         link: Option<Arc<crate::transport::link_model::LinkModel>>,
+        cap_rate: Option<u64>,
     ) -> Result<
         (
             TransportPublicKey,
@@ -4623,6 +5865,8 @@ pub mod mock_transport {
         )
         .await;
         socket.link = link;
+        socket.egress =
+            cap_rate.map(|rate| crate::transport::egress_cap::EgressCap::new(rate, vt.clone()));
         let socket = Arc::new(socket);
 
         // Use the same VirtualTime for both MockSocket and protocol layer
@@ -4670,6 +5914,7 @@ pub mod mock_transport {
             Some(time_source),
             congestion_config,
             None,
+            None,
         )
         .await
         .map(|(pk, (o, _), s)| (pk, o, s))
@@ -4689,6 +5934,30 @@ pub mod mock_transport {
         OutboundConnectionHandler<MockSocket, crate::simulation::VirtualTime>,
         SocketAddr,
     )> {
+        create_mock_peer_with_link_model_and_cap(
+            link,
+            channels,
+            time_source,
+            congestion_config,
+            None,
+        )
+        .await
+    }
+
+    /// [`create_mock_peer_with_link_model`] with a node-wide egress cap at
+    /// `cap_rate` bytes per second on the socket, as `total-bandwidth-limit`
+    /// gives a real node.
+    pub async fn create_mock_peer_with_link_model_and_cap(
+        link: Arc<crate::transport::link_model::LinkModel>,
+        channels: Channels,
+        time_source: crate::simulation::VirtualTime,
+        congestion_config: Option<CongestionControlConfig>,
+        cap_rate: Option<u64>,
+    ) -> anyhow::Result<(
+        TransportPublicKey,
+        OutboundConnectionHandler<MockSocket, crate::simulation::VirtualTime>,
+        SocketAddr,
+    )> {
         create_mock_peer_internal_vt_with_congestion(
             PacketDropPolicy::ReceiveAll,
             PacketDelayPolicy::NoDelay,
@@ -4698,6 +5967,7 @@ pub mod mock_transport {
             Some(time_source),
             congestion_config,
             Some(link),
+            cap_rate,
         )
         .await
         .map(|(pk, (o, _), s)| (pk, o, s))
@@ -5283,6 +6553,226 @@ pub mod mock_transport {
             joiner_view.is_some(),
             crate_at_or_above_floor,
             "joiner's view of the gateway version must follow the production floor exactly"
+        );
+        Ok(())
+    }
+
+    /// `join_versions` (#5940): a completed gateway handshake is counted once,
+    /// under the joiner's version and the legacy transport.
+    #[tokio::test]
+    async fn a_completed_gateway_join_is_counted() -> anyhow::Result<()> {
+        use crate::transport::join_versions::{JoinTransport, test_registry};
+        let channels = Arc::new(DashMap::new());
+        let (_peer_pub, mut peer, _peer_addr) =
+            create_mock_peer(Default::default(), channels.clone()).await?;
+        let (gw_pub, (_oc, mut gw_conn), gw_addr) =
+            create_mock_gateway(Default::default(), channels).await?;
+        let counters = test_registry::isolate(gw_addr);
+
+        let pending = peer.connect(gw_pub, gw_addr).await;
+        let _joiner = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+        let _gateway = tokio::time::timeout(Duration::from_secs(10), gw_conn.recv())
+            .await?
+            .ok_or(anyhow::anyhow!("no connection"))?;
+
+        let counts = counters.take();
+        let legacy: u64 = counts[0].iter().sum();
+        assert_eq!(legacy, 1, "one completed handshake, one join");
+        assert_eq!(
+            counts[0][0], 1,
+            "counted under this build's own version (slot 0)"
+        );
+        assert_eq!(counts[1].iter().sum::<u64>(), 0, "nothing is Native");
+        assert_eq!(JoinTransport::ALL[0], JoinTransport::LegacyIntro);
+        Ok(())
+    }
+
+    /// `join_versions` (#5940): an intro the gateway decodes and acks is NOT a
+    /// join. The joiner's packets after its intro are dropped, so the gateway
+    /// never gets the joiner's final ack. The gateway's ack has reached the
+    /// joiner by the time its connect returns, so the gateway has decoded the
+    /// intro and passed the version check: a count taken at intro receipt or
+    /// at the version check would already be here.
+    #[tokio::test]
+    async fn an_intro_without_a_completed_handshake_is_not_counted() -> anyhow::Result<()> {
+        use crate::transport::join_versions::test_registry;
+        let channels = Arc::new(DashMap::new());
+        let (_peer_pub, mut peer, _peer_addr) = create_mock_peer(
+            PacketDropPolicy::Ranges(vec![1..usize::MAX]),
+            channels.clone(),
+        )
+        .await?;
+        let (gw_pub, (_oc, mut gw_conn), gw_addr) =
+            create_mock_gateway(Default::default(), channels).await?;
+        let counters = test_registry::isolate(gw_addr);
+
+        let pending = peer.connect(gw_pub, gw_addr).await;
+        let joined = tokio::time::timeout(Duration::from_secs(60), pending).await?;
+        assert!(
+            joined.is_ok(),
+            "the joiner got the gateway's ack, so the gateway handled the intro"
+        );
+        assert!(
+            gw_conn.try_recv().is_err(),
+            "the gateway must not have completed the handshake"
+        );
+        let counts = counters.take();
+        assert_eq!(
+            counts.iter().flatten().sum::<u64>(),
+            0,
+            "an intro is not a join"
+        );
+        Ok(())
+    }
+
+    /// `join_versions` (#5940): a NON-gateway completes the same server-side
+    /// handshake when it accepts a restarted peer's intro on an established
+    /// connection, and that is not a gateway join. Pins the `is_gateway`
+    /// check in the `gw_connection_tasks` success arm: without it this
+    /// reconnect is counted.
+    #[tokio::test]
+    async fn a_non_gateway_accepting_a_restarted_peer_does_not_count_a_join() -> anyhow::Result<()>
+    {
+        use crate::transport::join_versions::test_registry;
+        let channels = Arc::new(DashMap::new());
+        let (listener_pub, (mut listener, mut listener_inbound), listener_addr) =
+            create_mock_peer_internal(
+                Default::default(),
+                PacketDelayPolicy::NoDelay,
+                false,
+                channels.clone(),
+                None,
+                None,
+            )
+            .await?;
+        let counters = test_registry::isolate(listener_addr);
+        let restarting_addr = crate::transport::test_net::subnet().addr(1);
+
+        // The two peers hole-punch to each other, so the listener holds an
+        // established connection to `restarting_addr`.
+        let (first_pub, mut first, _) =
+            create_mock_peer_at_addr(Default::default(), restarting_addr, channels.clone()).await?;
+        let listener_pub_for_first = listener_pub.clone();
+        let first_side = GlobalExecutor::spawn(async move {
+            let pending = first.connect(listener_pub_for_first, listener_addr).await;
+            let conn = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+            Ok::<_, anyhow::Error>((first, conn))
+        });
+        let pending = listener.connect(first_pub, restarting_addr).await;
+        let _listener_side = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+        let (first, first_conn) = first_side.await??;
+
+        // The peer restarts at the same address with a new identity and sends
+        // its intro to the listener, which accepts it as a reconnect.
+        drop(first_conn);
+        drop(first);
+        let (_restarted_pub, mut restarted, _) =
+            create_mock_peer_at_addr(Default::default(), restarting_addr, channels).await?;
+        let pending = restarted.connect(listener_pub, listener_addr).await;
+        let _restarted_conn = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+        let reconnect = tokio::time::timeout(Duration::from_secs(10), listener_inbound.recv())
+            .await?
+            .ok_or(anyhow::anyhow!("listener accepted no reconnect"))?;
+        assert_eq!(
+            reconnect.remote_addr(),
+            restarting_addr,
+            "the listener completed the reconnect handshake, so the gated arm ran"
+        );
+
+        let counts = counters.take();
+        assert_eq!(
+            counts.iter().flatten().sum::<u64>(),
+            0,
+            "a non-gateway's reconnect handshake is not a gateway join"
+        );
+        Ok(())
+    }
+
+    /// A peer that restarts after our session to it ended is still accepted
+    /// through the existing NAT hole (#3673), also when the ended session's
+    /// entry has already been swept: the sweep turns it into `RecentlyClosed`,
+    /// and a valid restart intro on that entry is accepted like one on an
+    /// `Established` entry. Without that, the intro is dropped and the peer
+    /// needs a full NAT traversal.
+    #[tokio::test(start_paused = true)]
+    async fn a_non_gateway_accepts_a_restart_after_the_ended_session_was_swept()
+    -> anyhow::Result<()> {
+        let (logs, log_guard) = crate::util::test_log_capture::install();
+        let channels = Arc::new(DashMap::new());
+        let (listener_pub, (mut listener, mut listener_inbound), listener_addr) =
+            create_mock_peer_internal(
+                Default::default(),
+                PacketDelayPolicy::NoDelay,
+                false,
+                channels.clone(),
+                None,
+                None,
+            )
+            .await?;
+        let restarting_addr = crate::transport::test_net::subnet().addr(1);
+        let bystander_addr = crate::transport::test_net::subnet().addr(2);
+
+        let (first_pub, mut first, _) =
+            create_mock_peer_at_addr(Default::default(), restarting_addr, channels.clone()).await?;
+        let listener_pub_for_first = listener_pub.clone();
+        let first_side = GlobalExecutor::spawn(async move {
+            let pending = first.connect(listener_pub_for_first, listener_addr).await;
+            let conn = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+            Ok::<_, anyhow::Error>((first, conn))
+        });
+        let pending = listener.connect(first_pub, restarting_addr).await;
+        let listener_side = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+        let (first, first_conn) = first_side.await??;
+
+        // The session ends on our side (what the unanswered-ping and idle
+        // timeouts do): the entry stays `Established` with a closed channel.
+        drop(listener_side);
+        drop(first_conn);
+        drop(first);
+
+        // Time passes past the sweep interval. The sweep runs on the next
+        // iteration of the listener loop, which an unrelated stray intro from
+        // a bystander triggers; it must not be the restarted peer's own intro.
+        tokio::time::advance(RATE_LIMIT_CLEANUP_INTERVAL + Duration::from_secs(1)).await;
+        let (_bystander_pub, mut bystander, _) =
+            create_mock_peer_at_addr(Default::default(), bystander_addr, channels.clone()).await?;
+        let bystander_task = GlobalExecutor::spawn(async move {
+            let pending = bystander.connect(listener_pub.clone(), listener_addr).await;
+            drop(tokio::time::timeout(Duration::from_secs(5), pending).await);
+            (bystander, listener_pub)
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let (_restarted_pub, mut restarted, _) =
+            create_mock_peer_at_addr(Default::default(), restarting_addr, channels).await?;
+        let (_, listener_pub) = bystander_task.await?;
+        let pending = restarted.connect(listener_pub, listener_addr).await;
+        let _restarted_conn = tokio::time::timeout(Duration::from_secs(60), pending).await??;
+        let reconnect = tokio::time::timeout(Duration::from_secs(10), listener_inbound.recv())
+            .await?
+            .ok_or(anyhow::anyhow!("listener accepted no reconnect"))?;
+        assert_eq!(
+            reconnect.remote_addr(),
+            restarting_addr,
+            "the listener accepted the restarted peer's intro"
+        );
+
+        // Fail closed: if the sweep had not run, the intro would have been
+        // accepted by the `Established` restart path and this test would pass
+        // without touching the `RecentlyClosed` branch. Require the log of
+        // that branch, and none from the other one.
+        drop(log_guard);
+        let logs = logs.lock().unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("new intro on recently closed connection")),
+            "the restart must be accepted by the RecentlyClosed branch; captured: {logs:?}"
+        );
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.contains("new intro on established connection")),
+            "the Established restart path must not have handled it; captured: {logs:?}"
         );
         Ok(())
     }
@@ -6857,6 +8347,7 @@ pub mod mock_transport {
                 addr,
                 UdpTransportConfig::default(),
                 None,
+                None,
             )
             .expect("listener setup");
         (public, handler, listen_handle, addr)
@@ -7253,6 +8744,7 @@ pub mod mock_transport {
                 is_gateway,
                 addr,
                 UdpTransportConfig::default(),
+                None,
                 None,
             )
             .expect("listener setup");
@@ -8344,6 +9836,164 @@ pub mod mock_transport {
                 Ok((conn, gw_addr, gw, gw_key, joiner_key))
             }
 
+            /// Two handshakes from the same IP:port (a joiner that restarted
+            /// from the same address) each get their own gateway inbound key.
+            #[tokio::test]
+            async fn gateway_inbound_key_is_fresh_for_each_handshake() -> anyhow::Result<()> {
+                let vt = VirtualTime::new();
+                let channels: Channels = Arc::new(DashMap::new());
+                let mut remote = ScriptedRemote::new(&channels);
+                let (gw_pub, (_gw, mut gw_conns), gw_addr) = create_mock_peer_internal_vt(
+                    PacketDropPolicy::ReceiveAll,
+                    PacketDelayPolicy::NoDelay,
+                    true,
+                    channels.clone(),
+                    None,
+                    Some(vt.clone()),
+                )
+                .await?;
+
+                let mut keys = Vec::new();
+                let mut conns = Vec::new();
+                for _ in 0..2 {
+                    // The per-IP intro throttle runs on the gateway's clock.
+                    vt.advance(Duration::from_secs(2));
+                    let mut joiner_key = [0u8; 16];
+                    GlobalRng::fill_bytes(&mut joiner_key);
+                    let mut payload = PROTOC_VERSION.to_vec();
+                    payload.extend_from_slice(&joiner_key);
+                    let intro =
+                        PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(&payload, &gw_pub);
+                    remote.send(gw_addr, intro.data());
+                    let gw_key = tokio::time::timeout(WAIT, async {
+                        loop {
+                            if let Some(msg) = open(remote.recv().await, joiner_key) {
+                                let (key, _, _) = ack_ok_parts(&msg.payload)
+                                    .expect("the gateway answers with a success ack");
+                                break key;
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the gateway answers the intro");
+                    let ack = SymmetricMessage::ack_ok(&cipher(gw_key), joiner_key, gw_addr)?;
+                    remote.send(gw_addr, ack.data());
+                    let conn = tokio::time::timeout(WAIT, gw_conns.recv())
+                        .await?
+                        .expect("the gateway hands over the connection");
+                    keys.push(gw_key);
+                    conns.push(conn);
+                }
+                assert_ne!(
+                    keys[0], keys[1],
+                    "each handshake must get its own inbound key"
+                );
+                Ok(())
+            }
+
+            /// A peer that restarts from the same IP:port and reconnects
+            /// through `accept_restarted_peer` gets a new inbound key for each
+            /// restart, different from the first session's key and from the
+            /// previous restart's.
+            #[tokio::test]
+            async fn restart_accepted_by_a_peer_gets_a_fresh_inbound_key() -> anyhow::Result<()> {
+                let vt = VirtualTime::new();
+                let channels: Channels = Arc::new(DashMap::new());
+                let mut remote = ScriptedRemote::new(&channels);
+                // The inbound receiver is kept and drained: the listener stops
+                // when it cannot deliver an accepted restart.
+                let (peer_pub, (mut peer, mut inbound_conns), peer_addr) =
+                    create_mock_peer_internal_vt(
+                        PacketDropPolicy::ReceiveAll,
+                        PacketDelayPolicy::NoDelay,
+                        false,
+                        channels.clone(),
+                        None,
+                        Some(vt.clone()),
+                    )
+                    .await?;
+
+                // First session: the peer dials the remote and answers its
+                // intro, so it holds an established connection to the remote.
+                let conn = peer
+                    .connect(remote.keypair.public().clone(), remote.addr)
+                    .await;
+                let conn = tokio::spawn(conn);
+                let intro = remote.recv().await;
+                let decrypted = PacketData::<_, MAX_PACKET_SIZE>::from_buf(&intro)
+                    .try_decrypt_asym(remote.keypair.secret())
+                    .expect("the first packet is the peer's intro");
+                let (_, first_key) =
+                    split_asym_intro_payload(decrypted.data()).expect("well-formed intro");
+                let mut remote_key = [0u8; 16];
+                GlobalRng::fill_bytes(&mut remote_key);
+                let mut payload = PROTOC_VERSION.to_vec();
+                payload.extend_from_slice(&remote_key);
+                let our_intro =
+                    PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(&payload, &peer_pub);
+                remote.send(peer_addr, our_intro.data());
+                let ack = SymmetricMessage::ack_ok(&cipher(first_key), remote_key, peer_addr)?;
+                remote.send(peer_addr, ack.data());
+                let _first_conn = established(conn).await;
+
+                // Real-time bound only as a hang guard: the sockets are in-memory
+                // and the peer's clock is virtual, so a healthy run answers at
+                // once. It is generous so a heavily loaded host cannot trip it.
+                const WAIT_REAL: Duration = Duration::from_secs(30);
+
+                // Each restart: the same address sends a new intro. A retry
+                // covers the window in which the previous restart's handshake
+                // has not yet been recorded as an established connection.
+                let mut keys = vec![first_key];
+                let mut restarted = Vec::new();
+                for _ in 0..2 {
+                    let mut joiner_key = [0u8; 16];
+                    GlobalRng::fill_bytes(&mut joiner_key);
+                    let mut payload = PROTOC_VERSION.to_vec();
+                    payload.extend_from_slice(&joiner_key);
+                    let mut accepted = None;
+                    for _ in 0..20 {
+                        // The per-IP intro throttle runs on the peer's clock.
+                        vt.advance(Duration::from_secs(2));
+                        let intro = PacketData::<_, MAX_PACKET_SIZE>::encrypt_with_pubkey(
+                            &payload, &peer_pub,
+                        );
+                        remote.send(peer_addr, intro.data());
+                        let answer = tokio::time::timeout(WAIT_REAL, async {
+                            loop {
+                                let packet = remote.inbound.recv().await.expect("channel open");
+                                if let Some(msg) = open(packet.data, joiner_key) {
+                                    if let Some((key, _, _)) = ack_ok_parts(&msg.payload) {
+                                        break key;
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                        if let Ok(key) = answer {
+                            accepted = Some(key);
+                            break;
+                        }
+                    }
+                    let key = accepted.expect("the peer accepts the restarted remote");
+                    let ack = SymmetricMessage::ack_ok(&cipher(key), joiner_key, peer_addr)?;
+                    remote.send(peer_addr, ack.data());
+                    // The restarted session is delivered once its handshake
+                    // completes; until then the address has no recorded state.
+                    restarted.push(
+                        tokio::time::timeout(WAIT_REAL, inbound_conns.recv())
+                            .await
+                            .expect("the restarted session is delivered")
+                            .expect("channel open"),
+                    );
+                    keys.push(key);
+                }
+                assert_ne!(keys[1], keys[0], "a restart must not reuse the first key");
+                assert_ne!(keys[2], keys[1], "each restart must get its own key");
+                assert_ne!(keys[2], keys[0], "a restart must not reuse the first key");
+                Ok(())
+            }
+
             /// Hole punch, the side that answered the remote's intro
             /// (`RemoteInbound` arm): the WAN bench case.
             #[tokio::test]
@@ -8502,5 +10152,56 @@ pub mod mock_transport {
                 Ok(())
             }
         }
+    }
+}
+
+/// A native dial on a transport with no QUIC upgrades is refused as
+/// `Unavailable`. A peer-to-peer dial counts as a native setup; a gateway join
+/// does not (its caller counts it), so the A+ pair comparison never sees it.
+#[cfg(test)]
+mod native_dial_unavailable_tests {
+    use super::*;
+    use crate::transport::OutboundConnector as _;
+
+    async fn unavailable_dial(addr: SocketAddr, join: bool) -> Vec<String> {
+        let (send_queue, _rx) = mpsc::channel(1);
+        let handler: OutboundConnectionHandler = OutboundConnectionHandler {
+            send_queue,
+            expected_non_gateway: Default::default(),
+            quic_availability: super::super::quic::QuicAvailabilityWatch::disabled(),
+            upgrade_site: Default::default(),
+            egress_cap: None,
+            quic_endpoint: None,
+            quic_stack: std::sync::Weak::new(),
+        };
+        let dial = super::super::NativeDial {
+            addr,
+            key: super::super::TransportKeypair::new().public().clone(),
+            is_gateway: join,
+            within: std::time::Duration::from_secs(8),
+            join,
+        };
+        let result = handler.connect_native(dial).await;
+        assert!(matches!(
+            result,
+            Err(super::super::NativeSetupOutcome::Unavailable)
+        ));
+        super::super::TRANSPORT_METRICS
+            .quic_events_of(addr)
+            .into_iter()
+            .filter(|event| event.starts_with("(\"setup\""))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_gateway_join_is_not_counted_as_a_native_setup() {
+        let peer_to_peer = unavailable_dial("203.0.113.71:4401".parse().unwrap(), false).await;
+        assert_eq!(
+            peer_to_peer,
+            ["(\"setup\", Unavailable)"],
+            "premise: a peer-to-peer dial is counted"
+        );
+        let join = unavailable_dial("203.0.113.72:4401".parse().unwrap(), true).await;
+        assert!(join.is_empty(), "a gateway join is not counted: {join:?}");
     }
 }

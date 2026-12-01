@@ -277,8 +277,8 @@ enum InstallRecord {
     /// Installed: clear the #4073 install gate, the #5799 cooldown, and the
     /// staged copy.
     Clear,
-    /// A present-but-wrong release (checksum or signature): count it toward
-    /// the #4073 install gate.
+    /// A present-but-wrong release (checksum, signature, or binary version):
+    /// count it toward the #4073 install gate.
     Gate,
     /// Any other failure: cool the release down, recording this error
     /// (#5799). Deliberately includes a missing manifest or asset, which is
@@ -430,7 +430,8 @@ pub fn macos_dmg_asset_name(tag_name: &str) -> String {
 }
 
 /// Deterministic "this release's artifacts do not verify" error: a checksum
-/// MISMATCH or an invalid/wrong-length release signature.
+/// MISMATCH, an invalid/wrong-length release signature, or a binary version or
+/// bundle-layout verification failure.
 ///
 /// Distinct from TRANSIENT failures (GitHub/download outage, a checksum manifest
 /// that is still propagating, extraction/disk errors) so the per-target-version
@@ -450,10 +451,10 @@ impl std::fmt::Display for ReleaseVerificationError {
 impl std::error::Error for ReleaseVerificationError {}
 
 /// Whether `err` is a deterministic release-verification failure (checksum /
-/// signature), i.e. a "bad release" signal that should count toward the
-/// install-failure gate. Checks the top-level error type; the verification call
-/// sites deliberately propagate it without wrapping `.context()` so this
-/// downcast stays reliable.
+/// signature / binary version), i.e. a "bad release" signal that should count
+/// toward the install-failure gate. Checks the top-level error type; the
+/// verification call sites deliberately propagate it without wrapping
+/// `.context()` so this downcast stays reliable.
 fn is_release_verification_failure(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ReleaseVerificationError>().is_some()
 }
@@ -759,6 +760,25 @@ impl UpdateCommand {
         current_version: &str,
         meter: &staged::ByteMeter<'_>,
     ) -> Result<InstallOutcome> {
+        let expected_version = Version::parse(super::auto_update::version_from_tag(
+            &release.tag_name,
+        ))
+        .with_context(|| {
+            format!(
+                "Failed to parse target release tag {} as semver",
+                release.tag_name
+            )
+        })?;
+        let current_ver =
+            Version::parse(current_version).context("Failed to parse current version as semver")?;
+        if !self.force && expected_version <= current_ver {
+            return Err(ReleaseVerificationError(format!(
+                "Refusing non-upgrade install: target version {expected_version} is not newer \
+                 than current version {current_ver}."
+            ))
+            .into());
+        }
+
         // macOS DMG-swap path: when running from inside a .app bundle,
         // in-place binary replacement would invalidate the bundle's code
         // signature and Gatekeeper would refuse to launch the result on
@@ -780,7 +800,10 @@ impl UpdateCommand {
                 .and_then(|exe| super::service::macos_app_bundle_path(&exe))
                 .is_some();
 
-            match self.maybe_perform_bundle_update(release, meter).await {
+            match self
+                .maybe_perform_bundle_update(release, &expected_version, meter)
+                .await
+            {
                 Ok(true) => {
                     tracing::info!("DMG-swap update staged for release {}", release.tag_name);
                     if !self.quiet {
@@ -828,10 +851,11 @@ impl UpdateCommand {
                         );
                     }
                     // No update was installed. Surface as a bundle-skip carrying
-                    // whether the cause was a deterministic DMG checksum/signature
-                    // failure (counts toward the gate, #4073) vs a transient one
-                    // (leaves the gate unchanged), even though we exit 0 to
-                    // protect the signed bundle.
+                    // whether the cause was a deterministic DMG checksum,
+                    // signature, or binary version failure (counts toward the
+                    // gate, #4073) vs a transient one (leaves the gate
+                    // unchanged), even though we exit 0 to protect the signed
+                    // bundle.
                     let verification_failure = is_release_verification_failure(&e);
                     return Ok(InstallOutcome::BundleSkipped {
                         verification_failure,
@@ -950,8 +974,12 @@ impl UpdateCommand {
         // Use a subdirectory per archive to avoid filename collisions
         let freenet_extract_dir = temp_dir.path().join("freenet");
         fs::create_dir_all(&freenet_extract_dir)?;
-        let extracted_freenet =
-            extract_binary(&freenet_archive_path, &freenet_extract_dir, "freenet")?;
+        let extracted_freenet = extract_binary(
+            &freenet_archive_path,
+            &freenet_extract_dir,
+            "freenet",
+            Some(&expected_version),
+        )?;
 
         let current_exe = std::env::current_exe().context("Failed to get current executable")?;
 
@@ -1293,7 +1321,9 @@ impl UpdateCommand {
             return;
         }
 
-        let extracted_fdev = match extract_binary(&archive_path, &extract_dir, "fdev") {
+        // fdev carries its own crate version independent of freenet's release
+        // tag, so skip the release-tag version equality check here.
+        let extracted_fdev = match extract_binary(&archive_path, &extract_dir, "fdev", None) {
             Ok(path) => path,
             Err(e) => {
                 if !self.quiet {
@@ -1349,6 +1379,7 @@ impl UpdateCommand {
     async fn maybe_perform_bundle_update(
         &self,
         release: &Release,
+        expected_version: &Version,
         meter: &staged::ByteMeter<'_>,
     ) -> Result<bool> {
         let current_exe = std::env::current_exe()
@@ -1460,6 +1491,24 @@ impl UpdateCommand {
                 ditto.status,
                 String::from_utf8_lossy(&ditto.stderr).trim()
             );
+        }
+
+        // Verify that the staged app bundle contains a regular, in-bundle
+        // `freenet-bin` reporting the target release version before handing it
+        // off to the detached swap script. Uses `verify_binary_version` so we
+        // do not alter permissions inside the signed bundle.
+        let verify_result =
+            ensure_regular_binary_in_root(&staged_app, &["Contents", "MacOS", "freenet-bin"])
+                .and_then(|staged_bin| verify_binary_version(&staged_bin, Some(expected_version)));
+        if let Err(e) = verify_result {
+            if let Err(cleanup_err) = std::fs::remove_dir_all(&staged_app) {
+                tracing::warn!(
+                    error = %cleanup_err,
+                    path = %staged_app.display(),
+                    "Failed to remove rejected staged app bundle"
+                );
+            }
+            return Err(e);
         }
 
         let script_path = write_updater_script()?;
@@ -1687,10 +1736,27 @@ async fn fetch_release_assets(tag: &str, quiet: bool) -> Result<Release> {
         );
     }
 
-    response
+    let release = response
         .json::<Release>()
         .await
-        .context("Failed to parse release info")
+        .context("Failed to parse release info")?;
+    validate_release_tag(&release, tag)?;
+    Ok(release)
+}
+
+/// Verify that a fetched release's `tag_name` matches the exact tag requested.
+///
+/// Prevents a spoofed `/releases/tags/{tag}` response from substituting an
+/// older release's metadata and signed assets.
+fn validate_release_tag(release: &Release, requested_tag: &str) -> Result<()> {
+    if release.tag_name != requested_tag {
+        anyhow::bail!(
+            "Release tag mismatch: requested {requested_tag}, API returned {}. \
+             Refusing to install.",
+            release.tag_name
+        );
+    }
+    Ok(())
 }
 
 /// Download a small release asset fully into memory. Used for the
@@ -2072,7 +2138,12 @@ async fn download_file_counted(
     Ok(())
 }
 
-fn extract_binary(archive_path: &Path, dest_dir: &Path, name: &str) -> Result<PathBuf> {
+fn extract_binary(
+    archive_path: &Path,
+    dest_dir: &Path,
+    name: &str,
+    expected_version: Option<&Version>,
+) -> Result<PathBuf> {
     // Extract with path traversal protection
     let dest_dir_canonical = dest_dir
         .canonicalize()
@@ -2096,15 +2167,92 @@ fn extract_binary(archive_path: &Path, dest_dir: &Path, name: &str) -> Result<Pa
     #[cfg(not(target_os = "windows"))]
     let binary_name = name.to_string();
 
-    let binary_path = dest_dir.join(&binary_name);
-    if !binary_path.exists() {
-        anyhow::bail!("{name} binary not found in archive");
-    }
+    let binary_path = ensure_regular_binary_in_root(dest_dir, &[&binary_name])?;
 
-    // Verify the binary is executable and works
-    verify_binary(&binary_path)?;
+    // Verify the binary is executable, works, and matches the expected release version
+    verify_binary(&binary_path, expected_version)?;
 
     Ok(binary_path)
+}
+
+/// Verify that `root/<relative_components...>` resolves to an existing regular
+/// file strictly inside `root` with no symlinks on the file or any intermediate
+/// directory.
+///
+/// Rejecting symlinks and non-regular files before `chmod` or execution stops a
+/// crafted archive or app bundle from redirecting verification or permission
+/// changes outside its staging directory.
+fn ensure_regular_binary_in_root(root: &Path, relative_components: &[&str]) -> Result<PathBuf> {
+    let root_canonical = root
+        .canonicalize()
+        .context("Failed to canonicalize staging root")?;
+    let mut cur = root.to_path_buf();
+    let Some((file_name, dirs)) = relative_components.split_last() else {
+        return Err(
+            ReleaseVerificationError("Expected binary path cannot be empty".to_string()).into(),
+        );
+    };
+
+    for dir in dirs {
+        cur.push(dir);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ReleaseVerificationError(format!(
+                    "Expected directory '{}' missing under {}",
+                    cur.display(),
+                    root.display()
+                ))
+                .into());
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to inspect directory {}", cur.display()));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ReleaseVerificationError(format!(
+                "Security error: expected directory '{}' is a symlink or non-directory",
+                cur.display()
+            ))
+            .into());
+        }
+    }
+
+    cur.push(file_name);
+    let meta = match fs::symlink_metadata(&cur) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ReleaseVerificationError(format!(
+                "{file_name} binary not found in archive or bundle"
+            ))
+            .into());
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to inspect extracted binary {}", cur.display()));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ReleaseVerificationError(format!(
+            "Security error: extracted binary '{}' is not a regular file",
+            cur.display()
+        ))
+        .into());
+    }
+
+    let canonical = cur
+        .canonicalize()
+        .context("Failed to canonicalize extracted binary path")?;
+    if !canonical.starts_with(&root_canonical) {
+        return Err(ReleaseVerificationError(format!(
+            "Security error: binary '{}' resolves outside staging directory",
+            cur.display()
+        ))
+        .into());
+    }
+
+    Ok(cur)
 }
 
 fn extract_tar_gz(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Path) -> Result<()> {
@@ -2117,6 +2265,10 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Pat
         .context("Failed to read archive entries")?
     {
         let mut entry = entry.context("Failed to read archive entry")?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            anyhow::bail!("Security error: archive contains symlink or hardlink entry");
+        }
         let path = entry.path().context("Failed to get entry path")?;
 
         // Security: Prevent path traversal attacks
@@ -2132,8 +2284,6 @@ fn extract_tar_gz(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Pat
 
 #[cfg(target_os = "windows")]
 fn extract_zip(archive_path: &Path, dest_dir: &Path, dest_dir_canonical: &Path) -> Result<()> {
-    use std::io::Read;
-
     let file = File::open(archive_path).context("Failed to open archive")?;
     let mut archive = zip::ZipArchive::new(file).context("Failed to read zip archive")?;
 
@@ -2195,16 +2345,77 @@ fn validate_extract_path(dest_dir: &Path, dest_dir_canonical: &Path, path: &Path
     Ok(())
 }
 
-fn verify_binary(binary_path: &Path) -> Result<()> {
-    // Set executable permissions first
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(binary_path)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(binary_path, perms)?;
+/// Parse the semver version from `freenet --version` stdout.
+///
+/// Matches the single `Freenet version: <semver> (...)` line emitted by
+/// `freenet --version`, tolerating leading lines, an optional `v` prefix, and
+/// trailing lines such as `Build timestamp: ...`. Rejects ambiguous output
+/// containing multiple `Freenet version:` lines.
+pub(crate) fn parse_reported_freenet_version(stdout: &str) -> Option<Version> {
+    let mut found: Option<Version> = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("Freenet version:") {
+            if found.is_some() {
+                return None;
+            }
+            let token = rest.split_whitespace().next()?;
+            let version_str = super::auto_update::version_from_tag(token);
+            found = Some(Version::parse(version_str).ok()?);
+        }
+    }
+    found
+}
+
+/// Compare two semver versions by release identity (`major.minor.patch[-pre]`),
+/// ignoring `+build` metadata per SemVer 2.0.0 precedence and matching
+/// `scripts/gateway-auto-update.sh`.
+fn same_release_version(actual: &Version, expected: &Version) -> bool {
+    actual.major == expected.major
+        && actual.minor == expected.minor
+        && actual.patch == expected.patch
+        && actual.pre == expected.pre
+}
+
+/// Validate `--version` stdout from a downloaded binary.
+///
+/// When `expected_version` is `Some`, the output must include a parseable
+/// `Freenet version: <semver>` line matching `expected_version`. This binds
+/// the binary to the requested release tag so an older archive and manifest
+/// cannot be replayed under a newer tag.
+fn verify_version_output(stdout: &str, expected_version: Option<&Version>) -> Result<()> {
+    if !stdout.contains("Freenet") && !stdout.contains("freenet") {
+        return Err(ReleaseVerificationError(format!(
+            "Downloaded binary doesn't appear to be Freenet. \
+             Got: {}",
+            stdout.trim()
+        ))
+        .into());
     }
 
+    if let Some(expected) = expected_version {
+        let reported = parse_reported_freenet_version(stdout).ok_or_else(|| {
+            ReleaseVerificationError(format!(
+                "Downloaded binary did not report a parseable Freenet version \
+                 (expected {expected}). Got: {}",
+                stdout.trim()
+            ))
+        })?;
+
+        if !same_release_version(&reported, expected) {
+            return Err(ReleaseVerificationError(format!(
+                "Downloaded binary version mismatch: expected {expected}, got {reported}. \
+                 Refusing to install."
+            ))
+            .into());
+        }
+    }
+
+    Ok(())
+}
+
+/// Execute `<binary> --version` without altering file permissions and validate
+/// its output against `expected_version`.
+fn verify_binary_version(binary_path: &Path, expected_version: Option<&Version>) -> Result<()> {
     // Run --version to verify the binary works
     let output = Command::new(binary_path)
         .arg("--version")
@@ -2218,17 +2429,21 @@ fn verify_binary(binary_path: &Path) -> Result<()> {
         );
     }
 
-    // Verify output contains expected version format
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.contains("Freenet") && !stdout.contains("freenet") {
-        anyhow::bail!(
-            "Downloaded binary doesn't appear to be Freenet. \
-             Got: {}",
-            stdout.trim()
-        );
+    verify_version_output(&stdout, expected_version)
+}
+
+fn verify_binary(binary_path: &Path, expected_version: Option<&Version>) -> Result<()> {
+    // Set executable permissions first
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(binary_path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(binary_path, perms)?;
     }
 
-    Ok(())
+    verify_binary_version(binary_path, expected_version)
 }
 
 /// Check if the on-disk systemd unit has drifted from the current
@@ -2237,22 +2452,62 @@ fn verify_binary(binary_path: &Path) -> Result<()> {
 /// `update_service_file` (equality-based since #4287).
 #[cfg(target_os = "linux")]
 fn ensure_service_file_updated(binary_path: &Path, quiet: bool) -> Result<()> {
-    // Try user service first
+    // SAFETY: `geteuid(2)` is always safe and touches no memory.
+    let euid = unsafe { libc::geteuid() };
+
     let home_dir = dirs::home_dir();
     let user_service_path = home_dir
         .as_ref()
         .map(|h| h.join(".config/systemd/user/freenet.service"));
+    let system_service_path = Path::new("/etc/systemd/system/freenet.service");
 
-    if let Some(ref service_path) = user_service_path {
-        if service_path.exists() {
-            return update_service_file(binary_path, service_path, false, quiet);
+    ensure_service_file_updated_at(
+        binary_path,
+        user_service_path.as_deref(),
+        system_service_path,
+        quiet,
+        euid,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_service_file_updated_at(
+    binary_path: &Path,
+    user_service_path: Option<&Path>,
+    system_service_path: &Path,
+    quiet: bool,
+    euid: u32,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Try user service first, unless running as root with a preserved non-root
+    // HOME (e.g. `sudo -E freenet update`) where we must not modify another
+    // user's unit file as root.
+    if let Some(service_path) = user_service_path {
+        if let Ok(meta) = fs::symlink_metadata(service_path) {
+            if meta.file_type().is_file() && (euid != 0 || meta.uid() == 0) {
+                return update_service_file_with_euid(
+                    binary_path,
+                    service_path,
+                    false,
+                    quiet,
+                    euid,
+                );
+            }
         }
     }
 
     // Try system service
-    let system_service_path = Path::new("/etc/systemd/system/freenet.service");
-    if system_service_path.exists() {
-        return update_service_file(binary_path, system_service_path, true, quiet);
+    if let Ok(meta) = fs::symlink_metadata(system_service_path) {
+        if meta.file_type().is_file() {
+            return update_service_file_with_euid(
+                binary_path,
+                system_service_path,
+                true,
+                quiet,
+                euid,
+            );
+        }
     }
 
     Ok(())
@@ -2298,6 +2553,63 @@ fn render_current_systemd_unit(
     }
 }
 
+/// Backup, rewrite, and record the hash sidecar for a systemd unit file using
+/// `O_NOFOLLOW` + fd-based `fchmod` so masked units (`-> /dev/null`) or
+/// planted symlinks are never written or chmodded.
+#[cfg(target_os = "linux")]
+fn write_updated_service_files(
+    service_path: &Path,
+    new_content: &str,
+    hash_path: &Path,
+    new_hash: &str,
+    system_mode: bool,
+    quiet: bool,
+) -> Result<()> {
+    let target_mode = system_mode.then_some(super::service::SYSTEM_UNIT_FILE_MODE);
+
+    // Create backup of existing service file in case user had customizations.
+    // Never widen permissions on the backup file (stays private under umask 077).
+    let backup_path = service_path.with_extension("service.bak");
+    if let Err(e) = super::service::copy_regular_file_nofollow(service_path, &backup_path) {
+        if !quiet {
+            stderr_line!(
+                "Warning: Failed to backup service file: {}. Continuing anyway.",
+                e
+            );
+        }
+    } else if !quiet {
+        println!("Backed up existing service file to {:?}", backup_path);
+    }
+
+    // Write the updated service file. In system mode, explicitly fchmod to
+    // 0o644 so `umask(0o077)` (#4196) does not lock out systemd or non-root
+    // `freenet update` readers.
+    super::service::write_regular_file_nofollow(service_path, new_content.as_bytes(), target_mode)
+        .context("Failed to write updated service file")?;
+
+    // Record the hash of what we just wrote. A failed sidecar write only
+    // weakens future user-modification detection (it falls back to
+    // treating the unit as ours), so warn but continue.
+    let sidecar_bytes = format!("{new_hash}\n");
+    if let Err(e) = super::service::write_regular_file_nofollow(
+        hash_path,
+        sidecar_bytes.as_bytes(),
+        target_mode,
+    ) {
+        if !quiet {
+            stderr_line!(
+                "Warning: failed to write service hash sidecar at {}: {}. \
+                 User-modification detection on the next `freenet update` \
+                 will fall back to treating the unit as ours.",
+                hash_path.display(),
+                e
+            );
+        }
+    }
+
+    Ok(())
+}
+
 /// Update a specific service file if its on-disk content has drifted
 /// from the current template.
 ///
@@ -2322,24 +2634,65 @@ fn render_current_systemd_unit(
 /// whether the artifact is a macOS wrapper or a systemd unit — so the
 /// Linux path reuses it rather than duplicating the logic.
 #[cfg(target_os = "linux")]
-fn update_service_file(
+fn update_service_file_with_euid(
     binary_path: &Path,
     service_path: &Path,
     system_mode: bool,
     quiet: bool,
+    euid: u32,
 ) -> Result<()> {
-    let content = fs::read_to_string(service_path).context("Failed to read service file")?;
-    let hash_path = service_path.with_extension("service.hash");
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
 
+    // Skip masked (`-> /dev/null`) or operator-symlinked units cleanly instead
+    // of following the symlink or chmodding its target.
+    let sym_meta = fs::symlink_metadata(service_path).context("Failed to inspect service file")?;
+    if !sym_meta.file_type().is_file() {
+        return Ok(());
+    }
+
+    let mut unit_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(service_path)
+        .context("Failed to open service file")?;
+    if !unit_file
+        .metadata()
+        .context("Failed to inspect service file")?
+        .file_type()
+        .is_file()
+    {
+        return Ok(());
+    }
+    let mut content = String::new();
+    unit_file
+        .read_to_string(&mut content)
+        .context("Failed to read service file")?;
+
+    let hash_path = service_path.with_extension("service.hash");
     let new_content = render_current_systemd_unit(binary_path, &content, system_mode)?;
 
     // Read the sidecar non-fatally: a missing/unreadable sidecar means
     // "no recorded hash" (migration shape for every pre-#4287 install).
     let sidecar_raw = fs::read_to_string(&hash_path).ok();
     let action = decide_wrapper_action(&new_content, Some(&content), sidecar_raw.as_deref());
+    let target_mode = system_mode.then_some(super::service::SYSTEM_UNIT_FILE_MODE);
 
     match &action {
         WrapperAction::UserModified { on_disk_hash } => {
+            if system_mode {
+                if let Err(e) =
+                    super::service::ensure_regular_file_readable_for_euid(&hash_path, euid)
+                {
+                    if !quiet {
+                        stderr_line!(
+                            "Warning: failed to update permissions on service hash sidecar at {}: {}.",
+                            hash_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
             if !quiet {
                 stderr_line!(
                     "Warning: systemd unit at {} differs from the current Freenet \
@@ -2361,7 +2714,12 @@ fn update_service_file(
             // missing/malformed — backfill it so a future hand-edit is
             // detected instead of silently clobbered. No daemon-reload:
             // the unit text didn't change.
-            if let Err(e) = write_wrapper_hash_sidecar(&hash_path, h) {
+            let sidecar_bytes = format!("{h}\n");
+            if let Err(e) = super::service::write_regular_file_nofollow(
+                &hash_path,
+                sidecar_bytes.as_bytes(),
+                target_mode,
+            ) {
                 if !quiet {
                     stderr_line!(
                         "Warning: failed to backfill service hash sidecar at {}: {}. \
@@ -2372,11 +2730,39 @@ fn update_service_file(
                     );
                 }
             }
+            if system_mode {
+                if let Err(e) =
+                    super::service::ensure_regular_file_readable_for_euid(service_path, euid)
+                {
+                    if !quiet {
+                        stderr_line!(
+                            "Warning: failed to update permissions on service file at {}: {}.",
+                            service_path.display(),
+                            e
+                        );
+                    }
+                }
+            }
             return Ok(());
         }
         WrapperAction::UpToDate {
             backfill_sidecar: None,
         } => {
+            if system_mode {
+                for path in [service_path, hash_path.as_path()] {
+                    if let Err(e) =
+                        super::service::ensure_regular_file_readable_for_euid(path, euid)
+                    {
+                        if !quiet {
+                            stderr_line!(
+                                "Warning: failed to update permissions on {}: {}.",
+                                path.display(),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
             return Ok(()); // Already up to date, sidecar already correct.
         }
         WrapperAction::WriteOurs { .. } => {
@@ -2392,36 +2778,14 @@ fn update_service_file(
         println!("Updating service file to add auto-update support...");
     }
 
-    // Create backup of existing service file in case user had customizations
-    let backup_path = service_path.with_extension("service.bak");
-    if let Err(e) = fs::copy(service_path, &backup_path) {
-        if !quiet {
-            stderr_line!(
-                "Warning: Failed to backup service file: {}. Continuing anyway.",
-                e
-            );
-        }
-    } else if !quiet {
-        println!("Backed up existing service file to {:?}", backup_path);
-    }
-
-    // Write the updated service file
-    fs::write(service_path, &new_content).context("Failed to write updated service file")?;
-
-    // Record the hash of what we just wrote. A failed sidecar write only
-    // weakens future user-modification detection (it falls back to
-    // treating the unit as ours), so warn but continue.
-    if let Err(e) = write_wrapper_hash_sidecar(&hash_path, new_hash) {
-        if !quiet {
-            stderr_line!(
-                "Warning: failed to write service hash sidecar at {}: {}. \
-                 User-modification detection on the next `freenet update` \
-                 will fall back to treating the unit as ours.",
-                hash_path.display(),
-                e
-            );
-        }
-    }
+    write_updated_service_files(
+        service_path,
+        &new_content,
+        &hash_path,
+        new_hash,
+        system_mode,
+        quiet,
+    )?;
 
     // Reload systemd daemon
     let mut cmd = Command::new("systemctl");
@@ -2826,14 +3190,13 @@ fn ensure_service_file_updated(binary_path: &Path, quiet: bool) -> Result<()> {
     let needs_update = match &current_value {
         None => {
             // No registry entry — check if there's a legacy scheduled task to migrate
-            let has_legacy_task = std::process::Command::new("schtasks")
+            std::process::Command::new("schtasks")
                 .args(["/query", "/tn", "Freenet"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
-                .unwrap_or(false);
-            has_legacy_task
+                .unwrap_or(false)
         }
         Some(val) => !val.contains("run-wrapper"),
     };
@@ -2876,42 +3239,438 @@ fn ensure_service_file_updated(_binary_path: &Path, _quiet: bool) -> Result<()> 
     Ok(())
 }
 
-fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
-    let backup_path = dest.with_extension("old");
-    let parent_dir = dest
+/// Normalize a file's parent directory path, treating a bare relative filename's
+/// empty parent (`""`) as `"."`.
+fn normalized_parent(path: &Path) -> Result<&Path> {
+    let parent = path
         .parent()
         .context("Destination path has no parent directory")?;
+    if parent.as_os_str().is_empty() {
+        Ok(Path::new("."))
+    } else {
+        Ok(parent)
+    }
+}
 
-    // Remove old backup if it exists
-    if backup_path.exists() {
-        fs::remove_file(&backup_path).context("Failed to remove old backup")?;
+/// Compare file names using the platform's path-casing semantics (ASCII
+/// case-insensitive on Windows NTFS, exact on Unix).
+fn backup_name_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Strip a filename prefix using platform path-casing semantics.
+fn strip_backup_name_prefix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    #[cfg(windows)]
+    {
+        if name.len() >= prefix.len()
+            && name.is_char_boundary(prefix.len())
+            && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            Some(&name[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        name.strip_prefix(prefix)
+    }
+}
+
+/// Returns true only when `path` definitely does not exist (`ErrorKind::NotFound`).
+///
+/// On Windows, a delete-pending file (`STATUS_DELETE_PENDING`) returns
+/// `PermissionDenied` from `symlink_metadata`, not `NotFound`; treating any
+/// error as "slot free" would pick an un-renamable delete-pending path.
+#[cfg_attr(unix, allow(dead_code))]
+fn path_is_free(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Primary backup path used when a platform requires moving `dest` aside before
+/// installing the replacement (Windows). Between those two renames there is no
+/// binary at `dest`, so a supervisor that kills `freenet update` there puts the
+/// moved-aside binary back (the run wrapper's crash-loop update, #6152).
+pub(crate) fn binary_backup_path(dest: &Path) -> PathBuf {
+    dest.with_extension("old")
+}
+
+/// Returns true if `candidate` is either the primary [`binary_backup_path`] for
+/// `dest` (`freenet.old`) or a rotated unique fallback backup
+/// (`freenet.old.<pid>` / `freenet.old.<pid>.<seq>`) in the same directory.
+pub(crate) fn is_binary_backup_file(dest: &Path, candidate: &Path) -> bool {
+    let Ok(dest_parent) = normalized_parent(dest) else {
+        return false;
+    };
+    let Ok(cand_parent) = normalized_parent(candidate) else {
+        return false;
+    };
+    if cand_parent != dest_parent {
+        return false;
+    }
+    let Some(dest_name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(cand_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if backup_name_eq(cand_name, dest_name) {
+        return false;
+    }
+    let backup = binary_backup_path(dest);
+    let Some(base_name) = backup.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if backup_name_eq(cand_name, base_name) {
+        return true;
+    }
+    let Some(suffix) =
+        strip_backup_name_prefix(cand_name, base_name).and_then(|s| s.strip_prefix('.'))
+    else {
+        return false;
+    };
+    !suffix.is_empty()
+        && !suffix.starts_with('.')
+        && !suffix.ends_with('.')
+        && !suffix.contains("..")
+        && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Find existing backup files for `dest` in priority order for crash recovery:
+/// newest modification time first, then rotated fallback backups
+/// (`freenet.old.<pid>*`) ahead of `freenet.old` on mtime tie, then
+/// deterministic name order.
+pub(crate) fn find_binary_backup_candidates(dest: &Path) -> Vec<PathBuf> {
+    let Ok(parent) = normalized_parent(dest) else {
+        return Vec::new();
+    };
+    let primary = binary_backup_path(dest);
+    let Some(base_name) = primary.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, bool, String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_binary_backup_file(dest, &path) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_rotated = !backup_name_eq(&name, base_name);
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        found.push((mtime, is_rotated, name, path));
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    found.into_iter().map(|(_, _, _, p)| p).collect()
+}
+
+static REPLACE_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Age threshold after which orphaned `.{file_name}.new.<pid>.<seq>.tmp`
+/// staging files from killed or AV-interrupted updates are swept.
+const STALE_STAGING_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Maximum `create_new(true)` staging-filename attempts before failing.
+const MAX_STAGE_TEMP_ATTEMPTS: usize = 64;
+
+/// Maximum numeric sequence suffix for rotated Windows backup paths
+/// (`freenet.old.<pid>.<seq>`).
+#[cfg_attr(unix, allow(dead_code))]
+const MAX_BACKUP_ROTATION_SEQUENCE: u32 = 1024;
+
+/// Maximum rotated backup targets tried if moving `dest` aside encounters
+/// concurrent collisions or delete-pending slots on Windows.
+#[cfg_attr(unix, allow(dead_code))]
+const MAX_BACKUP_RENAME_ATTEMPTS: usize = 8;
+
+/// Copy `new_binary` into a unique same-directory staging file, apply executable
+/// permissions on Unix, and `sync_all()` the file before returning its path.
+fn stage_binary_to_temp(new_binary: &Path, parent_dir: &Path, dest: &Path) -> Result<PathBuf> {
+    let file_name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let pid = std::process::id();
+
+    let mut src = File::open(new_binary).context("Failed to open new binary for installation")?;
+
+    let mut last_err = None;
+    let mut staged: Option<(PathBuf, File)> = None;
+    for _ in 0..MAX_STAGE_TEMP_ATTEMPTS {
+        let seq = REPLACE_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent_dir.join(format!(".{file_name}.new.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staged = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => {
+                return Err(e).context("Failed to create staging file in target directory");
+            }
+        }
+    }
+    let (temp_new, mut dst) = staged.ok_or_else(|| {
+        last_err
+            .map(anyhow::Error::from)
+            .unwrap_or_else(|| anyhow::anyhow!("exhausted staging file candidates"))
+            .context("Failed to create unique staging file in target directory")
+    })?;
+
+    let stage_result: io::Result<()> = (|| {
+        io::copy(&mut src, &mut dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = dst.metadata()?.permissions();
+            perms.set_mode(0o755);
+            dst.set_permissions(perms)?;
+        }
+        dst.sync_all()?;
+        Ok(())
+    })();
+
+    drop(dst);
+    if let Err(e) = stage_result {
+        drop(fs::remove_file(&temp_new));
+        return Err(e).context("Failed to copy and sync new binary to target directory");
     }
 
-    // First, copy new binary to a temp location in the same directory
-    // This ensures the rename will be atomic (same filesystem)
-    let file_stem = dest.file_name().unwrap_or_default().to_string_lossy();
-    let temp_new = parent_dir.join(format!(".{file_stem}.new.tmp"));
-    fs::copy(new_binary, &temp_new).context("Failed to copy new binary to target directory")?;
+    Ok(temp_new)
+}
 
-    // Set executable permissions on temp file
+/// Best-effort sweep of old orphaned `.{file_name}.new.<pid>.<seq>.tmp` files
+/// left behind by hard-killed or AV-interrupted previous updates.
+fn sweep_stale_staging_temps(parent_dir: &Path, dest: &Path) {
+    let Some(file_name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let prefix = format!(".{file_name}.new.");
+    let our_prefix = format!(".{file_name}.new.{}.", std::process::id());
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = fs::read_dir(parent_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".tmp") {
+            continue;
+        }
+        if strip_backup_name_prefix(&name, &prefix).is_none()
+            || strip_backup_name_prefix(&name, &our_prefix).is_some()
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= STALE_STAGING_TEMP_MAX_AGE);
+        if is_old {
+            drop(fs::remove_file(entry.path()));
+        }
+    }
+}
+
+/// Best-effort fsync of `dir` after a directory entry rename on Unix so the
+/// updated entry is durable across power loss. Filesystems that do not support
+/// directory fsync (e.g. returning `EINVAL`) are ignored.
+fn sync_parent_dir(dir: &Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&temp_new)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&temp_new, perms)?;
+        if let Ok(dir_file) = File::open(dir) {
+            drop(dir_file.sync_all());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn cleanup_stale_backups(
+    dest: &Path,
+    active_backup: Option<&Path>,
+    remove_fn: &impl Fn(&Path) -> io::Result<()>,
+) {
+    for candidate in find_binary_backup_candidates(dest) {
+        if let Err(e) = remove_fn(&candidate) {
+            if active_backup.is_some_and(|b| b == candidate) {
+                stderr_line!(
+                    "Warning: Failed to remove backup file {}: {}",
+                    candidate.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn next_unique_rotated_backup_path(
+    dest: &Path,
+    pid: u32,
+    start_seq: u32,
+) -> Result<(PathBuf, u32)> {
+    let parent_dir = normalized_parent(dest)?;
+    let primary = binary_backup_path(dest);
+    let base_name = primary
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid backup file name")?;
+
+    if start_seq == 0 {
+        let first = parent_dir.join(format!("{base_name}.{pid}"));
+        if path_is_free(&first) {
+            return Ok((first, 1));
+        }
+    }
+    let first_numbered = start_seq.max(1);
+    for seq in first_numbered..=MAX_BACKUP_ROTATION_SEQUENCE {
+        let candidate = parent_dir.join(format!("{base_name}.{pid}.{seq}"));
+        if path_is_free(&candidate) {
+            return Ok((candidate, seq + 1));
+        }
+    }
+    anyhow::bail!(
+        "Could not allocate a unique backup path for {} after {MAX_BACKUP_ROTATION_SEQUENCE} attempts",
+        dest.display()
+    )
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn choose_backup_path(
+    dest: &Path,
+    pid: u32,
+    remove_fn: &impl Fn(&Path) -> io::Result<()>,
+) -> Result<(PathBuf, u32)> {
+    let primary = binary_backup_path(dest);
+    // Only try freeing the primary slot before moving `dest` aside; defer
+    // sweeping other stale backups until the new binary is safely installed at
+    // `dest` so retries never delete a surviving recovery copy prematurely.
+    if !path_is_free(&primary) {
+        drop(remove_fn(&primary));
+    }
+    if path_is_free(&primary) {
+        return Ok((primary, 0));
+    }
+    // Primary backup could not be removed (e.g. still locked or delete-pending
+    // on Windows from a prior update). Use a unique rotated backup path so the
+    // update is not blocked until reboot.
+    next_unique_rotated_backup_path(dest, pid, 0)
+}
+
+/// Two-step move-aside replacement used on Windows (where overwriting a running
+/// executable directly fails, but renaming it aside succeeds). Exposed as a
+/// cross-platform helper so Unix test suites also verify locked-backup fallback
+/// and rollback behavior.
+#[cfg_attr(unix, allow(dead_code))]
+fn replace_binary_two_step(
+    new_binary: &Path,
+    dest: &Path,
+    pid: u32,
+    remove_fn: impl Fn(&Path) -> io::Result<()>,
+) -> Result<PathBuf> {
+    replace_binary_two_step_with_rename(new_binary, dest, pid, remove_fn, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn replace_binary_two_step_with_rename(
+    new_binary: &Path,
+    dest: &Path,
+    pid: u32,
+    remove_fn: impl Fn(&Path) -> io::Result<()>,
+    rename_fn: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<PathBuf> {
+    let parent_dir = normalized_parent(dest)?;
+
+    // Stage the new binary in the same directory and fsync it before touching dest.
+    let temp_new = stage_binary_to_temp(new_binary, parent_dir, dest)?;
+
+    let mut backup_path = binary_backup_path(dest);
+    let mut moved_old = false;
+
+    if fs::symlink_metadata(dest).is_ok() {
+        let (initial_backup, mut next_seq) = match choose_backup_path(dest, pid, &remove_fn) {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(fs::remove_file(&temp_new));
+                return Err(e);
+            }
+        };
+        backup_path = initial_backup;
+
+        let mut last_err = None;
+        for attempt in 0..MAX_BACKUP_RENAME_ATTEMPTS {
+            match rename_fn(dest, &backup_path) {
+                Ok(()) => {
+                    last_err = None;
+                    moved_old = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt + 1 == MAX_BACKUP_RENAME_ATTEMPTS
+                        || fs::symlink_metadata(dest).is_err()
+                    {
+                        break;
+                    }
+                    match next_unique_rotated_backup_path(dest, pid, next_seq) {
+                        Ok((fallback, seq_after)) => {
+                            backup_path = fallback;
+                            next_seq = seq_after;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            drop(fs::remove_file(&temp_new));
+            #[cfg(unix)]
+            let ctx = "Failed to backup current binary. You may need to run with sudo.";
+            #[cfg(not(unix))]
+            let ctx = "Failed to backup current binary";
+            return Err(e).context(ctx);
+        }
     }
 
-    if dest.exists() {
-        // Rename current to backup (atomic on Unix)
-        fs::rename(dest, &backup_path)
-            .context("Failed to backup current binary. You may need to run with sudo.")?;
-    }
-
-    // Rename temp to dest (atomic on Unix)
-    if let Err(e) = fs::rename(&temp_new, dest) {
-        // Try to restore backup
-        if backup_path.exists() {
+    if let Err(e) = rename_fn(&temp_new, dest) {
+        if moved_old && fs::symlink_metadata(&backup_path).is_ok() {
             if let Err(restore_err) = fs::rename(&backup_path, dest) {
                 stderr_line!(
                     "CRITICAL: Failed to restore backup after update failure. \
@@ -2921,24 +3680,62 @@ fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
                 stderr_line!("Restore error: {}", restore_err);
             }
         }
-        // Clean up temp file (best-effort, failure is non-fatal during error recovery)
         drop(fs::remove_file(&temp_new));
         return Err(e).context("Failed to install new binary");
     }
 
-    // Remove backup on success
-    if backup_path.exists() {
-        if let Err(e) = fs::remove_file(&backup_path) {
-            // Non-fatal: warn but don't fail
-            stderr_line!(
-                "Warning: Failed to remove backup file {}: {}",
-                backup_path.display(),
-                e
-            );
+    sync_parent_dir(parent_dir);
+
+    // Only after the new binary is installed at `dest`, clean up the backup we
+    // just created (non-fatal on Windows when `dest` was the running exe) along
+    // with any previously locked backups whose processes have since exited.
+    let active = moved_old.then_some(backup_path.as_path());
+    cleanup_stale_backups(dest, active, &remove_fn);
+    sweep_stale_staging_temps(parent_dir, dest);
+
+    Ok(backup_path)
+}
+
+/// Replace the binary at `dest` with `new_binary`.
+///
+/// Both platforms first stage `new_binary` into a unique `create_new(true)`
+/// file in `dest`'s directory and call `sync_all()`. On Unix, `dest` is then
+/// replaced with a single atomic `rename(2)` (no missing-binary window). On
+/// Windows, `dest` is moved aside to `freenet.old` (or a unique rotated
+/// `freenet.old.<pid>[.<seq>]` if `freenet.old` is locked or delete-pending)
+/// before renaming the staged file into place, with rollback on failure.
+///
+/// # Errors
+///
+/// Returns an error if `dest` has no parent directory, if `new_binary` cannot
+/// be staged or synced, or if the rename into `dest` (or move-aside backup on
+/// Windows) fails.
+pub(crate) fn replace_binary(new_binary: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent_dir = normalized_parent(dest)?;
+        let temp_new = stage_binary_to_temp(new_binary, parent_dir, dest)?;
+
+        // On Unix, rename(2) atomically replaces the directory entry at `dest`
+        // with zero window where `dest` is missing, while any running process
+        // keeps its old inode mapped until it exits.
+        if let Err(e) = fs::rename(&temp_new, dest) {
+            drop(fs::remove_file(&temp_new));
+            return Err(e).context("Failed to install new binary. You may need to run with sudo.");
         }
+
+        sync_parent_dir(parent_dir);
+        sweep_stale_staging_temps(parent_dir, dest);
+        Ok(())
     }
 
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        replace_binary_two_step(new_binary, dest, std::process::id(), |path| {
+            fs::remove_file(path)
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3319,6 +4116,66 @@ mod tests {
                 backfill_sidecar: None
             },
         );
+    }
+
+    /// Linux-only: a unit written by the previous template (the current
+    /// template without `OOMPolicy=continue`) is detected as stale and
+    /// rewritten, with or without a sidecar, while a hand-edited unit
+    /// (differs from both old and new template, sidecar records the old
+    /// hash) is skipped.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn previous_template_without_oom_policy_is_rewritten_user_edit_is_skipped() {
+        use std::path::PathBuf;
+        let binary = PathBuf::from("/usr/local/bin/freenet");
+        let log_dir = PathBuf::from("/home/u/.local/state/freenet");
+        let home = PathBuf::from("/home/svc");
+        let strip = |unit: &str| {
+            // Remove the whole block (comment lines and directive) so the result is
+            // what a node installed before this change has.
+            let start = unit
+                .find("# Do not stop the unit when a process other than the main process is\n")
+                .expect("template must contain the OOMPolicy comment block");
+            let end = unit.find("OOMPolicy=continue\n").expect("directive")
+                + "OOMPolicy=continue\n".len();
+            format!("{}{}", &unit[..start], &unit[end..])
+        };
+
+        let units = [
+            generate_user_service_file(&binary, &log_dir),
+            generate_system_service_file(&binary, &log_dir, "svc", &home),
+        ];
+        for new_unit in units {
+            assert!(new_unit.contains("OOMPolicy=continue\n"));
+            let previous = strip(&new_unit);
+            assert_ne!(previous, new_unit);
+            let previous_hash = wrapper_content_hash(&previous);
+            let new_hash = wrapper_content_hash(&new_unit);
+
+            // Sidecar records the previous template: stale, rewrite.
+            assert_eq!(
+                decide_wrapper_action(&new_unit, Some(&previous), Some(&previous_hash)),
+                WrapperAction::WriteOurs {
+                    new_hash: new_hash.clone()
+                }
+            );
+            // No sidecar (installs that predate it): treated as ours, rewrite.
+            assert_eq!(
+                decide_wrapper_action(&new_unit, Some(&previous), None),
+                WrapperAction::WriteOurs {
+                    new_hash: new_hash.clone()
+                }
+            );
+            // Hand-edited unit: sidecar still records the previous template.
+            let edited = previous.replace("MemoryMax=2G", "MemoryMax=4G");
+            assert_ne!(edited, previous);
+            assert_eq!(
+                decide_wrapper_action(&new_unit, Some(&edited), Some(&previous_hash)),
+                WrapperAction::UserModified {
+                    on_disk_hash: wrapper_content_hash(&edited)
+                }
+            );
+        }
     }
 
     /// Linux-only: `render_current_systemd_unit` must reproduce the
@@ -4026,6 +4883,269 @@ done
         assert_eq!(
             still_on_disk, user_edited,
             "user-modified wrapper must be preserved (sidecar hash mismatch)"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ensure_regular_file_readable_for_euid_respects_euid_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("unit.service");
+        fs::write(&file, b"[Unit]\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Non-root caller must be a no-op.
+        assert!(
+            !super::super::service::ensure_regular_file_readable_for_euid(&file, 1000).unwrap()
+        );
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Root caller upgrades 0o600 -> 0o644 and returns true, then is a no-op on 0o644.
+        assert!(super::super::service::ensure_regular_file_readable_for_euid(&file, 0).unwrap());
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+        assert!(!super::super::service::ensure_regular_file_readable_for_euid(&file, 0).unwrap());
+
+        // Root caller also repairs 0o640 -> 0o644 (missing other-read bit).
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(super::super::service::ensure_regular_file_readable_for_euid(&file, 0).unwrap());
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+
+        // Symlink must never be followed or chmodded.
+        let target = tmp.path().join("target.service");
+        fs::write(&target, b"secret").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join("link.service");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!super::super::service::ensure_regular_file_readable_for_euid(&link, 0).unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "symlink target permissions must never be changed"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn update_service_file_system_mode_keeps_unit_and_sidecar_world_readable_under_tight_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = crate::tests::ScopedUmask::new(0o077);
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("freenet");
+        let home = tmp.path().join("home-freenet");
+        let log_dir = home.join(".local/state/freenet");
+        let service_path = tmp.path().join("freenet.service");
+        let hash_path = service_path.with_extension("service.hash");
+        let backup_path = service_path.with_extension("service.bak");
+
+        // 1. Up-to-date system unit missing sidecar (euid == 0):
+        // backfill creates sidecar at 0o644 AND repairs 0o600 unit to 0o644.
+        let current_unit = generate_system_service_file(&bin, &log_dir, "freenet", &home);
+        fs::write(&service_path, &current_unit).unwrap();
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        update_service_file_with_euid(&bin, &service_path, true, /* quiet */ true, 0)
+            .expect("backfill path should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "up-to-date system unit at 0o600 must be repaired to 0o644 when euid == 0"
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "backfilled system service hash sidecar must be 0o644 under umask(0o077)"
+        );
+
+        // 2. Up-to-date system unit WITH sidecar both at 0o600 (euid == 0):
+        // UpToDate { backfill_sidecar: None } repairs both to 0o644.
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hash_path, fs::Permissions::from_mode(0o600)).unwrap();
+        update_service_file_with_euid(&bin, &service_path, true, /* quiet */ true, 0)
+            .expect("up-to-date repair path should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
+        );
+
+        // 3. UserModified system unit at 0o600 with 0o600 sidecar (euid == 0):
+        // leaves operator's hand-edited unit untouched at 0o600, repairs sidecar to 0o644.
+        let custom_unit = format!("{current_unit}\n# operator customization\n");
+        fs::write(&service_path, &custom_unit).unwrap();
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hash_path, fs::Permissions::from_mode(0o600)).unwrap();
+        update_service_file_with_euid(&bin, &service_path, true, /* quiet */ true, 0)
+            .expect("user-modified path should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "operator-modified unit permissions must not be altered"
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "sidecar must still be repaired to 0o644 so non-root updates detect hand-edits"
+        );
+
+        // 4. Masked unit symlink (e.g. `-> /dev/null`) is skipped cleanly without
+        // modifying the target's content or permissions.
+        let fake_dev_null = tmp.path().join("fake-dev-null");
+        fs::write(&fake_dev_null, b"untouched").unwrap();
+        fs::set_permissions(&fake_dev_null, fs::Permissions::from_mode(0o666)).unwrap();
+        let masked_unit = tmp.path().join("masked.service");
+        std::os::unix::fs::symlink(&fake_dev_null, &masked_unit).unwrap();
+        update_service_file_with_euid(&bin, &masked_unit, true, /* quiet */ true, 0)
+            .expect("masked symlink unit should be skipped cleanly");
+        assert_eq!(fs::read(&fake_dev_null).unwrap(), b"untouched");
+        assert_eq!(
+            fs::metadata(&fake_dev_null).unwrap().permissions().mode() & 0o777,
+            0o666
+        );
+
+        // 5. Stale unit at 0o600 rewritten via write_updated_service_files:
+        // unit and sidecar become 0o644, while a pre-existing 0o644 `.service.bak`
+        // is tightened to 0o600 so private unit contents are never exposed.
+        let stale_unit =
+            "[Unit]\nDescription=Old\n[Service]\nUser=freenet\nEnvironment=HOME=/home/freenet\n";
+        fs::write(&service_path, stale_unit).unwrap();
+        fs::set_permissions(&service_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&hash_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&backup_path, b"old-world-readable-backup").unwrap();
+        fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let new_hash = wrapper_content_hash(&current_unit);
+        write_updated_service_files(
+            &service_path,
+            &current_unit,
+            &hash_path,
+            &new_hash,
+            true,
+            /* quiet */ true,
+        )
+        .expect("write_updated_service_files should succeed");
+        assert_eq!(
+            fs::metadata(&service_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "rewritten system service unit must be 0o644"
+        );
+        assert_eq!(
+            fs::metadata(&hash_path).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE,
+            "rewritten system service hash sidecar must be 0o644"
+        );
+        assert_eq!(
+            fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "service backup must not have permissions widened to 0o644"
+        );
+
+        // 6. User mode (both backfill and rewrite) must keep private 0o600
+        // permissions under umask(0o077).
+        let real_home = dirs::home_dir().expect("home dir");
+        let current_user_unit =
+            generate_user_service_file(&bin, &real_home.join(".local/state/freenet"));
+        let user_backfill_unit = tmp.path().join("user-backfill.service");
+        let user_backfill_hash = user_backfill_unit.with_extension("service.hash");
+        fs::write(&user_backfill_unit, &current_user_unit).unwrap();
+        update_service_file_with_euid(&bin, &user_backfill_unit, false, /* quiet */ true, 0)
+            .expect("user backfill path should succeed");
+        assert_eq!(
+            fs::metadata(&user_backfill_hash)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "backfilled user service sidecar must remain private (0o600)"
+        );
+
+        let user_service_path = tmp.path().join("user-freenet.service");
+        let user_hash_path = user_service_path.with_extension("service.hash");
+        let user_backup_path = user_service_path.with_extension("service.bak");
+        fs::write(&user_service_path, stale_unit).unwrap();
+        write_updated_service_files(
+            &user_service_path,
+            &current_unit,
+            &user_hash_path,
+            &new_hash,
+            false,
+            /* quiet */ true,
+        )
+        .expect("user-mode write_updated_service_files should succeed");
+        assert_eq!(
+            fs::metadata(&user_service_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "user service unit must remain private (0o600) under umask(0o077)"
+        );
+        assert_eq!(
+            fs::metadata(&user_hash_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "user service hash sidecar must remain private (0o600) under umask(0o077)"
+        );
+        assert_eq!(
+            fs::metadata(&user_backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "user service backup must remain private (0o600) under umask(0o077)"
+        );
+
+        // 7. `sudo -E freenet update` guard: when euid == 0 and a non-root user
+        // unit exists in preserved HOME, skip the user unit and fall through to
+        // the system unit instead.
+        use std::os::unix::fs::MetadataExt;
+        let sudo_user_unit = tmp.path().join("preserved-home-user.service");
+        let sudo_user_hash = sudo_user_unit.with_extension("service.hash");
+        let sudo_sys_unit = tmp.path().join("fallthrough-system.service");
+        let sudo_sys_hash = sudo_sys_unit.with_extension("service.hash");
+        fs::write(&sudo_user_unit, &current_user_unit).unwrap();
+        if fs::metadata(&sudo_user_unit).unwrap().uid() == 0 {
+            // When tests run as root (e.g. Docker), give the simulated user unit
+            // a non-zero owner so the `meta.uid() == 0` guard is still exercised.
+            std::os::unix::fs::lchown(&sudo_user_unit, Some(65534), None).unwrap();
+        }
+        fs::write(&sudo_sys_unit, &current_unit).unwrap();
+        fs::set_permissions(&sudo_sys_unit, fs::Permissions::from_mode(0o600)).unwrap();
+
+        ensure_service_file_updated_at(
+            &bin,
+            Some(&sudo_user_unit),
+            &sudo_sys_unit,
+            /* quiet */ true,
+            0,
+        )
+        .expect("euid=0 with non-root user unit should fall through to system unit");
+        assert!(
+            !sudo_user_hash.exists(),
+            "root must not backfill or write inside a non-root user's unit directory"
+        );
+        assert!(
+            sudo_sys_hash.exists(),
+            "root must fall through to the system unit when skipping a non-root user unit"
+        );
+        assert_eq!(
+            fs::metadata(&sudo_sys_unit).unwrap().permissions().mode() & 0o777,
+            super::super::service::SYSTEM_UNIT_FILE_MODE
         );
     }
 
@@ -5517,5 +6637,938 @@ done
             "the remaining REST call must request an exact tag, so the assets we \
              install match the version we decided on"
         );
+    }
+
+    #[test]
+    fn verify_version_output_binds_release_version() {
+        let v_target = Version::parse("0.2.167").expect("valid target semver");
+        let v_pre = Version::parse("0.2.167-rc.1").expect("valid prerelease semver");
+        let v_build_a = Version::parse("0.2.167+build.a").expect("valid build semver");
+
+        // Matching freenet --version shapes (including CRLF, commit suffix,
+        // leading whitespace, leading log lines, prerelease, and +build metadata).
+        for ok_out in [
+            "Freenet version: 0.2.167 (abc1234)\nBuild timestamp: 2026-11-28T00:00:00Z\n",
+            "Freenet version: 0.2.167 (abc1234-dirty)\r\nBuild timestamp: 2026-11-28T00:00:00Z\r\n",
+            "Freenet version: 0.2.167\n",
+            "Freenet version: v0.2.167 (abc1234)\n",
+            "  Freenet version: 0.2.167 (abc1234)\n",
+            "warning: banner\nFreenet version: 0.2.167 (abc1234)\n",
+            "Freenet version: 0.2.167+ci.99 (abc1234)\n",
+        ] {
+            verify_version_output(ok_out, Some(&v_target))
+                .unwrap_or_else(|e| panic!("expected match for {ok_out:?}, got {e}"));
+        }
+        verify_version_output(
+            "Freenet version: 0.2.167+build.b (abc1234)\n",
+            Some(&v_build_a),
+        )
+        .expect("+build metadata must be ignored when comparing release versions");
+        verify_version_output("Freenet version: 0.2.167-rc.1 (abc1234)\n", Some(&v_pre))
+            .expect("matching prerelease must be accepted");
+
+        // Mismatched versions (patch/minor/major/prerelease drift in both
+        // directions) must fail closed as deterministic ReleaseVerificationError.
+        for bad_out in [
+            "Freenet version: 0.2.100 (oldhash)\nBuild timestamp: 2026-01-01T00:00:00Z\n",
+            "Freenet version: 0.2.168 (newhash)\n",
+            "Freenet version: 0.3.167 (minor)\n",
+            "Freenet version: 1.2.167 (major)\n",
+            "Freenet version: 0.2.167-rc.1 (prehash)\n",
+        ] {
+            let err = verify_version_output(bad_out, Some(&v_target))
+                .expect_err("version mismatch must be rejected");
+            assert!(
+                err.to_string().contains("version mismatch"),
+                "expected version mismatch error for {bad_out:?}, got: {err}"
+            );
+            assert!(
+                is_release_verification_failure(&err),
+                "version mismatch must classify as ReleaseVerificationError"
+            );
+        }
+        for bad_pre_out in [
+            "Freenet version: 0.2.167 (stable)\n",
+            "Freenet version: 0.2.167-rc.2 (other-pre)\n",
+        ] {
+            let err = verify_version_output(bad_pre_out, Some(&v_pre))
+                .expect_err("prerelease mismatch must be rejected");
+            assert!(is_release_verification_failure(&err));
+        }
+
+        // Unparseable, missing, double-v, or ambiguous Freenet version lines
+        // when expected_version is Some.
+        for unparseable in [
+            "Freenet Development Tool 0.3.329\n",
+            "Freenet version: not-a-semver\n",
+            "Freenet version: vv0.2.167 (double-v)\n",
+            "Freenet version:\n",
+            "Freenet version: 0.2.167 (a)\nFreenet version: 0.2.100 (b)\n",
+            "freenet\n",
+        ] {
+            let err = verify_version_output(unparseable, Some(&v_target))
+                .expect_err("unparseable version must be rejected when expected_version is Some");
+            assert!(
+                is_release_verification_failure(&err),
+                "unparseable version must classify as ReleaseVerificationError for {unparseable:?}"
+            );
+        }
+
+        // Empty or non-Freenet output is always rejected as a verification failure.
+        for non_freenet in ["", "other-tool 0.2.167\n"] {
+            let err = verify_version_output(non_freenet, Some(&v_target))
+                .expect_err("empty or non-Freenet output must be rejected");
+            assert!(is_release_verification_failure(&err));
+        }
+
+        // expected_version == None (used for fdev, which has its own crate version)
+        // accepts Freenet Development Tool output and still rejects non-Freenet output.
+        verify_version_output("Freenet Development Tool 0.3.329\n", None)
+            .expect("fdev version output must pass when expected_version is None");
+        let non_freenet_none = verify_version_output("unrelated 1.0.0\n", None)
+            .expect_err("non-Freenet output must be rejected even when expected_version is None");
+        assert!(is_release_verification_failure(&non_freenet_none));
+    }
+
+    #[test]
+    fn validate_release_tag_enforces_exact_tag_match() {
+        let release = Release {
+            tag_name: "v0.2.167".to_string(),
+            assets: Vec::new(),
+        };
+        validate_release_tag(&release, "v0.2.167").expect("matching release tag must pass");
+
+        let mismatched = Release {
+            tag_name: "v0.2.100".to_string(),
+            assets: Vec::new(),
+        };
+        let err = validate_release_tag(&mismatched, "v0.2.167")
+            .expect_err("mismatched API release tag must be refused");
+        assert!(
+            err.to_string().contains("Release tag mismatch"),
+            "expected Release tag mismatch error, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn retry_on_etxtbsy<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        // Under parallel `cargo test` on Linux, another test thread can fork
+        // while a freshly written test script's write fd is still open, causing
+        // `execve` to fail transiently with ETXTBSY (rust-lang/rust#114554).
+        let mut tries = 0;
+        loop {
+            match op() {
+                Err(e)
+                    if tries < 50
+                        && e.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<io::Error>()
+                                .and_then(|io_err| io_err.raw_os_error())
+                                == Some(libc::ETXTBSY)
+                        }) =>
+                {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_binary_rejects_mismatched_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let expected = Version::parse("0.2.167").expect("valid target semver");
+        let old = Version::parse("0.2.100").expect("valid old semver");
+
+        // Pack a real .tar.gz containing a stub `freenet` reporting 0.2.100.
+        let archive_path = dir.path().join("freenet-replayed.tar.gz");
+        {
+            let file = File::create(&archive_path).expect("create archive");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let script = b"#!/bin/sh\necho 'Freenet version: 0.2.100 (oldhash)'\necho 'Build timestamp: 2026-01-01T00:00:00Z'\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(script.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_data(&mut header, "freenet", &script[..])
+                .expect("append stub to tar");
+            tar.into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gzip");
+        }
+
+        // Targeting 0.2.167 must reject the 0.2.100 binary as a deterministic
+        // verification failure before installation.
+        let dest_mismatch = dir.path().join("extract-mismatch");
+        fs::create_dir_all(&dest_mismatch).expect("mkdir");
+        let err = retry_on_etxtbsy(|| {
+            extract_binary(&archive_path, &dest_mismatch, "freenet", Some(&expected))
+        })
+        .expect_err("replayed older binary (0.2.100) must be rejected when targeting 0.2.167");
+        assert!(
+            is_release_verification_failure(&err),
+            "version mismatch must classify as ReleaseVerificationError, got: {err}"
+        );
+
+        // Targeting 0.2.100 accepts the matching archive.
+        let dest_match = dir.path().join("extract-match");
+        fs::create_dir_all(&dest_match).expect("mkdir");
+        let extracted =
+            retry_on_etxtbsy(|| extract_binary(&archive_path, &dest_match, "freenet", Some(&old)))
+                .expect("matching version must succeed");
+        assert!(extracted.exists());
+
+        // An archive containing a symlink entry must be rejected before extraction.
+        let symlink_archive = dir.path().join("freenet-symlink.tar.gz");
+        {
+            let file = File::create(&symlink_archive).expect("create symlink archive");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            tar.append_link(&mut header, "freenet", "/bin/true")
+                .expect("append symlink");
+            tar.into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gzip");
+        }
+        let dest_sym = dir.path().join("extract-sym");
+        fs::create_dir_all(&dest_sym).expect("mkdir");
+        let sym_err = extract_binary(&symlink_archive, &dest_sym, "freenet", Some(&expected))
+            .expect_err("symlink entry in release archive must be rejected");
+        assert!(
+            sym_err.to_string().contains("symlink"),
+            "expected symlink rejection, got: {sym_err}"
+        );
+
+        // An archive containing a hardlink entry must also be rejected before extraction.
+        let hardlink_archive = dir.path().join("freenet-hardlink.tar.gz");
+        {
+            let file = File::create(&hardlink_archive).expect("create hardlink archive");
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tar.append_link(&mut header, "freenet", "/etc/passwd")
+                .expect("append hardlink");
+            tar.into_inner()
+                .expect("finish tar")
+                .finish()
+                .expect("finish gzip");
+        }
+        let dest_hard = dir.path().join("extract-hardlink");
+        fs::create_dir_all(&dest_hard).expect("mkdir");
+        let hard_err = extract_binary(&hardlink_archive, &dest_hard, "freenet", Some(&expected))
+            .expect_err("hardlink entry in release archive must be rejected");
+        assert!(
+            hard_err.to_string().contains("hardlink"),
+            "expected hardlink rejection, got: {hard_err}"
+        );
+
+        // Non-zero exit from --version is rejected, but stays a transient error
+        // (not ReleaseVerificationError) so a transient failure does not gate.
+        let failing_stub = dir.path().join("freenet-fail");
+        fs::write(&failing_stub, "#!/bin/sh\nexit 1\n").expect("write failing stub");
+        let fail_err = retry_on_etxtbsy(|| verify_binary(&failing_stub, Some(&expected)))
+            .expect_err("non-zero --version exit must be rejected");
+        assert!(
+            fail_err.to_string().contains("--version check failed"),
+            "expected --version failure error, got: {fail_err}"
+        );
+        assert!(
+            !is_release_verification_failure(&fail_err),
+            "non-zero --version exit must not permanently gate"
+        );
+
+        // fdev path passes expected_version = None and accepts fdev's independent version.
+        let fdev_stub = dir.path().join("fdev");
+        fs::write(
+            &fdev_stub,
+            "#!/bin/sh\necho 'Freenet Development Tool 0.3.329'\n",
+        )
+        .expect("write fdev stub");
+        retry_on_etxtbsy(|| verify_binary(&fdev_stub, None))
+            .expect("fdev stub must pass with expected_version = None");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_regular_binary_in_root_rejects_symlinks_and_missing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside-bin");
+        fs::write(&outside, "#!/bin/sh\nexit 0\n").expect("write outside");
+
+        // Regular bundle layout passes.
+        let ok_bundle = dir.path().join("ok.app");
+        let ok_macos = ok_bundle.join("Contents/MacOS");
+        fs::create_dir_all(&ok_macos).expect("mkdir ok bundle");
+        fs::write(ok_macos.join("freenet-bin"), b"binary").expect("write bin");
+        let resolved =
+            ensure_regular_binary_in_root(&ok_bundle, &["Contents", "MacOS", "freenet-bin"])
+                .expect("regular in-bundle binary must pass");
+        assert_eq!(resolved, ok_macos.join("freenet-bin"));
+
+        // Missing binary fails as ReleaseVerificationError.
+        let missing_bundle = dir.path().join("missing.app");
+        fs::create_dir_all(missing_bundle.join("Contents/MacOS")).expect("mkdir");
+        let missing_err =
+            ensure_regular_binary_in_root(&missing_bundle, &["Contents", "MacOS", "freenet-bin"])
+                .expect_err("missing bundle binary must fail");
+        assert!(is_release_verification_failure(&missing_err));
+
+        // Symlinked final binary fails as ReleaseVerificationError.
+        let sym_bin_bundle = dir.path().join("sym-bin.app");
+        fs::create_dir_all(sym_bin_bundle.join("Contents/MacOS")).expect("mkdir");
+        symlink(&outside, sym_bin_bundle.join("Contents/MacOS/freenet-bin")).expect("symlink bin");
+        let sym_bin_err =
+            ensure_regular_binary_in_root(&sym_bin_bundle, &["Contents", "MacOS", "freenet-bin"])
+                .expect_err("symlinked bundle binary must fail");
+        assert!(is_release_verification_failure(&sym_bin_err));
+
+        // Symlinked intermediate directory fails as ReleaseVerificationError.
+        let sym_dir_bundle = dir.path().join("sym-dir.app");
+        fs::create_dir_all(sym_dir_bundle.join("Contents")).expect("mkdir");
+        let external_dir = dir.path().join("external-macos");
+        fs::create_dir_all(&external_dir).expect("mkdir external");
+        fs::write(external_dir.join("freenet-bin"), b"binary").expect("write external bin");
+        symlink(&external_dir, sym_dir_bundle.join("Contents/MacOS")).expect("symlink dir");
+        let sym_dir_err =
+            ensure_regular_binary_in_root(&sym_dir_bundle, &["Contents", "MacOS", "freenet-bin"])
+                .expect_err("symlinked intermediate directory must fail");
+        assert!(is_release_verification_failure(&sym_dir_err));
+    }
+
+    #[test]
+    fn version_verification_binds_freenet_and_bundle_installs() {
+        // Method-bounded structural pins covering the release-tag check, the
+        // Linux/Windows binary install path, and the cfg(target_os = "macos")
+        // bundle-swap path (not compiled on Linux CI).
+        let src = strip_line_comments_for_pin(include_str!("update.rs"));
+        let production = src
+            .split_once(concat!("#[cfg(test)]\n", "mod tests {"))
+            .expect("test module")
+            .0;
+        let region = |signature: &str, end: &str| -> String {
+            let at = production
+                .find(signature)
+                .unwrap_or_else(|| panic!("missing `{signature}`"));
+            let body = &production[at..];
+            body[..body
+                .find(end)
+                .unwrap_or_else(|| panic!("missing end of `{signature}`"))]
+                .split_whitespace()
+                .collect::<String>()
+                .replace(",)", ")")
+        };
+
+        let fetch_assets = region("\nasync fn fetch_release_assets(", "\n}\n");
+        assert!(
+            fetch_assets.contains("validate_release_tag(&release,tag)?;"),
+            "fetch_release_assets must verify release.tag_name against the requested tag"
+        );
+
+        let download_install = region("\n    async fn download_and_install(", "\n    }\n");
+        assert!(
+            download_install.contains(
+                "extract_binary(&freenet_archive_path,&freenet_extract_dir,\"freenet\",Some(&expected_version))"
+            ),
+            "download_and_install must pass Some(&expected_version) to extract_binary for freenet"
+        );
+        assert!(
+            download_install.contains("if!self.force&&expected_version<=current_ver{"),
+            "download_and_install must refuse non-upgrade installs unless --force is set"
+        );
+
+        let try_fdev = region("\n    async fn try_update_fdev(", "\n    }\n");
+        assert!(
+            try_fdev.contains("extract_binary(&archive_path,&extract_dir,\"fdev\",None)"),
+            "try_update_fdev must pass None for fdev's independent crate version"
+        );
+
+        let bundle_body = region("\n    async fn maybe_perform_bundle_update(", "\n    }\n");
+        let regular_pos = bundle_body
+            .find("ensure_regular_binary_in_root(&staged_app,&[\"Contents\",\"MacOS\",\"freenet-bin\"])")
+            .expect("maybe_perform_bundle_update must validate staged bundle binary path");
+        let verify_pos = bundle_body
+            .find("verify_binary_version(&staged_bin,Some(expected_version))")
+            .expect("maybe_perform_bundle_update must verify staged bundle binary version");
+        let spawn_pos = bundle_body
+            .find("spawn_detached_updater(")
+            .expect("spawn_detached_updater not found in maybe_perform_bundle_update");
+        assert!(
+            regular_pos < verify_pos && verify_pos < spawn_pos,
+            "macOS bundle binary path + version verification must run before spawning the detached updater"
+        );
+    }
+
+    #[test]
+    fn parse_reported_freenet_version_matches_real_freenet_version_output() {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+        let expected = Version::parse(pkg_ver).expect("CARGO_PKG_VERSION must be valid semver");
+        let real_stdout = crate::format_version_output(
+            pkg_ver,
+            crate::build_info::GIT_COMMIT,
+            crate::build_info::GIT_DIRTY,
+            crate::build_info::BUILD_TIMESTAMP,
+        );
+        verify_version_output(&real_stdout, Some(&expected))
+            .expect("verify_version_output must accept real freenet --version output");
+
+        let wrong = Version::new(expected.major, expected.minor, expected.patch + 1);
+        let err = verify_version_output(&real_stdout, Some(&wrong))
+            .expect_err("real freenet --version output must fail against a different target");
+        assert!(is_release_verification_failure(&err));
+    }
+
+    #[test]
+    fn ensure_regular_binary_in_root_handles_windows_and_non_file_layouts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe_path = dir.path().join("freenet.exe");
+        fs::write(&exe_path, b"MZ").expect("write stub exe");
+        let resolved = ensure_regular_binary_in_root(dir.path(), &["freenet.exe"])
+            .expect("regular freenet.exe must pass");
+        assert_eq!(resolved, exe_path);
+
+        // A directory disguised as the target binary must be rejected as ReleaseVerificationError.
+        let dir_as_bin = dir.path().join("fake-root");
+        fs::create_dir_all(dir_as_bin.join("freenet.exe")).expect("mkdir fake exe");
+        let err = ensure_regular_binary_in_root(&dir_as_bin, &["freenet.exe"])
+            .expect_err("directory in place of binary must fail");
+        assert!(is_release_verification_failure(&err));
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let zip_path = dir.path().join("freenet.zip");
+            fs::write(&zip_path, b"PK\x03\x04").expect("write dummy zip");
+            let dest = dir.path().join("zip-out");
+            fs::create_dir_all(&dest).expect("mkdir");
+            let zip_err = extract_binary(&zip_path, &dest, "freenet", None)
+                .expect_err("zip extraction on non-Windows must return an error");
+            assert!(
+                zip_err
+                    .to_string()
+                    .contains("Zip extraction is only supported on Windows"),
+                "unexpected zip error: {zip_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_and_install_binds_target_version_from_release_tag() {
+        let meter = staged::ByteMeter::new(1024 * 1024);
+        let cmd = UpdateCommand {
+            check: false,
+            force: false,
+            quiet: true,
+        };
+
+        // Equal and lower release tags must fail closed at the non-upgrade guard
+        // before any asset lookup.
+        for tag in ["v0.2.167", "v0.2.100"] {
+            let release = Release {
+                tag_name: tag.to_string(),
+                assets: Vec::new(),
+            };
+            let err = cmd
+                .download_and_install(&release, "0.2.167", &meter)
+                .await
+                .expect_err("equal or lower tag must be refused");
+            assert!(
+                err.to_string().contains("Refusing non-upgrade install"),
+                "expected non-upgrade refusal for {tag}, got: {err:#}"
+            );
+            assert!(is_release_verification_failure(&err));
+        }
+
+        // A higher release tag must pass the non-upgrade guard and proceed to
+        // asset lookup. If `expected_version` were mistakenly parsed from
+        // `current_version` instead of `release.tag_name`, this would trip the
+        // non-upgrade guard instead of reaching asset lookup.
+        let higher_release = Release {
+            tag_name: "v0.2.168".to_string(),
+            assets: Vec::new(),
+        };
+        let higher_err = cmd
+            .download_and_install(&higher_release, "0.2.167", &meter)
+            .await
+            .expect_err("empty asset list must fail after non-upgrade guard");
+        assert!(
+            !higher_err
+                .to_string()
+                .contains("Refusing non-upgrade install"),
+            "higher target tag must pass non-upgrade guard, got: {higher_err:#}"
+        );
+        assert!(
+            higher_err.to_string().contains("No binary available"),
+            "expected asset lookup error after guard, got: {higher_err:#}"
+        );
+
+        // With --force, even a lower target tag bypasses the non-upgrade guard.
+        let forced = UpdateCommand {
+            check: false,
+            force: true,
+            quiet: true,
+        };
+        let lower_release = Release {
+            tag_name: "v0.2.100".to_string(),
+            assets: Vec::new(),
+        };
+        let forced_err = forced
+            .download_and_install(&lower_release, "0.2.167", &meter)
+            .await
+            .expect_err("empty asset list must fail after --force bypass");
+        assert!(
+            forced_err.to_string().contains("No binary available"),
+            "expected asset lookup error under --force, got: {forced_err:#}"
+        );
+
+        // End-to-end mock-release test (when unsigned transition manifests are
+        // permitted on Unix): serve a valid SHA256SUMS.txt and a real tarball
+        // whose binary reports `0.2.167` under release tag `v99.99.99`.
+        // Confirms `download_and_install` passes `Some(&expected_version)` from
+        // `release.tag_name` all the way into `extract_binary`/`verify_binary`.
+        #[cfg(unix)]
+        if !REQUIRE_RELEASE_SIGNATURE {
+            use sha2::Digest;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let archive_path = dir.path().join("freenet.tar.gz");
+            {
+                let file = File::create(&archive_path).expect("create tarball");
+                let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+                let mut tar = tar::Builder::new(enc);
+                let script = b"#!/bin/sh\necho 'Freenet version: 0.2.167 (oldhash)'\necho 'Build timestamp: 2026-01-01T00:00:00Z'\n";
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(script.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, "freenet", &script[..])
+                    .expect("append stub");
+                tar.into_inner()
+                    .expect("finish tar")
+                    .finish()
+                    .expect("finish gzip");
+            }
+            let archive_bytes = fs::read(&archive_path).expect("read tarball");
+            let digest = hex::encode(sha2::Sha256::digest(&archive_bytes));
+            let asset_name = staged::freenet_asset_name();
+            let sums_body = format!("{digest}  {asset_name}\n");
+
+            let server = httptest::Server::run();
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/SHA256SUMS.txt",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(sums_body)),
+            );
+            server.expect(
+                httptest::Expectation::matching(httptest::matchers::request::method_path(
+                    "GET",
+                    "/freenet.tar.gz",
+                ))
+                .times(1..)
+                .respond_with(httptest::responders::status_code(200).body(archive_bytes)),
+            );
+
+            let mock_release = Release {
+                tag_name: "v99.99.99".to_string(),
+                assets: vec![
+                    Asset {
+                        name: "SHA256SUMS.txt".to_string(),
+                        browser_download_url: server.url_str("/SHA256SUMS.txt"),
+                    },
+                    Asset {
+                        name: asset_name,
+                        browser_download_url: server.url_str("/freenet.tar.gz"),
+                    },
+                ],
+            };
+
+            let mut tries = 0;
+            let err = loop {
+                let res = cmd
+                    .download_and_install(&mock_release, "0.2.167", &meter)
+                    .await;
+                match res {
+                    Err(e)
+                        if tries < 50
+                            && e.chain().any(|cause| {
+                                cause
+                                    .downcast_ref::<io::Error>()
+                                    .and_then(|io_err| io_err.raw_os_error())
+                                    == Some(libc::ETXTBSY)
+                            }) =>
+                    {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(e) => break e,
+                    Ok(outcome) => panic!(
+                        "binary reporting 0.2.167 under tag v99.99.99 must be rejected, got {outcome:?}"
+                    ),
+                }
+            };
+            assert!(
+                err.to_string()
+                    .contains("Downloaded binary version mismatch: expected 99.99.99, got 0.2.167"),
+                "expected tag-bound version mismatch error, got: {err:#}"
+            );
+            assert!(is_release_verification_failure(&err));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_unix_replaces_directly_without_backup_or_temp_leftovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        let src = dir.path().join("freenet-new");
+        let stale_tmp = dir.path().join(".freenet.new.999999.0.tmp");
+        fs::write(&dest, b"old-binary").unwrap();
+        fs::write(&src, b"new-binary").unwrap();
+        fs::write(&stale_tmp, b"orphaned-staging").unwrap();
+        let two_hours_ago = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        filetime::set_file_mtime(&stale_tmp, two_hours_ago).unwrap();
+
+        replace_binary(&src, &dest).unwrap();
+
+        assert_eq!(fs::read(&dest).unwrap(), b"new-binary");
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "replaced binary must be executable (0o755)");
+        assert!(
+            !binary_backup_path(&dest).exists(),
+            "Unix replace_binary must rename directly without creating .old"
+        );
+        assert!(
+            !stale_tmp.exists(),
+            "stale staging temp from a prior killed update should be swept"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp") || name.contains(".old"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no staging or backup files should remain: {leftovers:?}"
+        );
+
+        // Fresh install when dest does not exist yet.
+        let fresh_dest = dir.path().join("freenet-fresh");
+        replace_binary(&src, &fresh_dest).unwrap();
+        assert_eq!(fs::read(&fresh_dest).unwrap(), b"new-binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_unix_failure_paths_preserve_dest_and_clean_staging_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        fs::write(&dest, b"original-binary").unwrap();
+
+        // 1. Missing source binary fails in stage_binary_to_temp without
+        //    touching dest or leaving staging temps.
+        let missing_src = dir.path().join("does-not-exist");
+        let err = replace_binary(&missing_src, &dest).expect_err("missing source must fail");
+        assert!(err.to_string().contains("Failed to open new binary"));
+        assert_eq!(fs::read(&dest).unwrap(), b"original-binary");
+
+        // 2. Rename failure (renaming a file over a directory fails with EISDIR
+        //    on Unix) cleans up the staged temp file and leaves the target intact.
+        let src = dir.path().join("freenet-new");
+        fs::write(&src, b"new-binary").unwrap();
+        let dest_dir = dir.path().join("freenet-dir-target");
+        fs::create_dir(&dest_dir).unwrap();
+        let rename_err =
+            replace_binary(&src, &dest_dir).expect_err("renaming file over directory must fail");
+        assert!(
+            rename_err
+                .to_string()
+                .contains("Failed to install new binary")
+        );
+        assert!(dest_dir.is_dir(), "target directory must remain intact");
+
+        let staging_leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(
+            staging_leftovers.is_empty(),
+            "failed Unix replace_binary must not leak staging temps: {staging_leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn sweep_stale_staging_temps_preserves_fresh_boundary_and_own_pid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet");
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let max_age_secs = STALE_STAGING_TEMP_MAX_AGE.as_secs() as i64;
+
+        let other_pid = std::process::id().wrapping_add(10_000);
+        let old_other = dir.path().join(format!(".freenet.new.{other_pid}.0.tmp"));
+        let fresh_other = dir.path().join(format!(".freenet.new.{other_pid}.1.tmp"));
+        let under_threshold = dir.path().join(format!(".freenet.new.{other_pid}.2.tmp"));
+        let old_own_pid = dir
+            .path()
+            .join(format!(".freenet.new.{}.999.tmp", std::process::id()));
+
+        for p in [&old_other, &fresh_other, &under_threshold, &old_own_pid] {
+            fs::write(p, b"staged").unwrap();
+        }
+        // Strictly older than STALE_STAGING_TEMP_MAX_AGE -> swept.
+        filetime::set_file_mtime(
+            &old_other,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs - 120, 0),
+        )
+        .unwrap();
+        // Just under STALE_STAGING_TEMP_MAX_AGE -> preserved.
+        filetime::set_file_mtime(
+            &under_threshold,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs + 120, 0),
+        )
+        .unwrap();
+        // Own PID even when ancient -> preserved.
+        filetime::set_file_mtime(
+            &old_own_pid,
+            filetime::FileTime::from_unix_time(now_secs - max_age_secs - 7200, 0),
+        )
+        .unwrap();
+
+        sweep_stale_staging_temps(dir.path(), &dest);
+
+        assert!(!old_other.exists(), "old other-PID temp must be swept");
+        assert!(fresh_other.exists(), "fresh other-PID temp must be kept");
+        assert!(
+            under_threshold.exists(),
+            "temp under STALE_STAGING_TEMP_MAX_AGE must be kept"
+        );
+        assert!(
+            old_own_pid.exists(),
+            "temp matching current PID prefix must be skipped"
+        );
+    }
+
+    #[test]
+    fn replace_binary_two_step_uses_unique_backup_when_old_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet.exe");
+        let src_v2 = dir.path().join("new-v2.exe");
+        let src_v3 = dir.path().join("new-v3.exe");
+        let primary_old = binary_backup_path(&dest);
+        let stale_other = dir.path().join("freenet.old.999");
+
+        fs::write(&dest, b"v1").unwrap();
+        fs::write(&src_v2, b"v2").unwrap();
+        fs::write(&src_v3, b"v3").unwrap();
+        fs::write(&primary_old, b"locked-v0").unwrap();
+        fs::write(&stale_other, b"stale-removable").unwrap();
+
+        // Simulate Windows ERROR_ACCESS_DENIED when removing primary_old.
+        let locked_primary = primary_old.clone();
+        let backup_v1 = replace_binary_two_step(&src_v2, &dest, 4242, |path| {
+            if path == locked_primary {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "locked by running wrapper",
+                ))
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .expect("locked freenet.old must not block binary replacement");
+
+        assert_eq!(fs::read(&dest).unwrap(), b"v2");
+        assert_eq!(
+            backup_v1,
+            dir.path().join("freenet.old.4242"),
+            "must fall back to a unique PID-qualified backup path"
+        );
+        assert!(
+            primary_old.exists(),
+            "locked primary backup remains untouched"
+        );
+        assert!(
+            !stale_other.exists(),
+            "unlocked stale backups should be cleaned up after swap succeeds"
+        );
+        assert!(
+            !backup_v1.exists(),
+            "unlocked rotated backup should be removed after swap"
+        );
+
+        // Second swap where BOTH primary_old AND freenet.old.4242 are locked.
+        fs::write(&backup_v1, b"locked-v1").unwrap();
+        let locked_second = backup_v1.clone();
+        let backup_v2 = replace_binary_two_step(&src_v3, &dest, 4242, |path| {
+            if path == locked_primary || path == locked_second {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            } else {
+                fs::remove_file(path)
+            }
+        })
+        .expect("locked primary and pid backup must allocate next sequence");
+
+        assert_eq!(fs::read(&dest).unwrap(), b"v3");
+        assert_eq!(backup_v2, dir.path().join("freenet.old.4242.1"));
+    }
+
+    #[test]
+    fn replace_binary_two_step_rolls_back_and_preserves_backups_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet.exe");
+        let src = dir.path().join("new.exe");
+        let stale_backup = dir.path().join("freenet.old.888");
+        fs::write(&dest, b"original-v1").unwrap();
+        fs::write(&src, b"candidate-v2").unwrap();
+        fs::write(&stale_backup, b"older-v0").unwrap();
+
+        // Fail the second rename (temp -> dest) after dest -> backup succeeded.
+        let dest_clone = dest.clone();
+        let err = replace_binary_two_step_with_rename(
+            &src,
+            &dest,
+            4242,
+            |p| fs::remove_file(p),
+            |from, to| {
+                if to == dest_clone {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "AV lock on second rename",
+                    ))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+        )
+        .expect_err("second rename failure must propagate");
+        assert!(err.to_string().contains("Failed to install new binary"));
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"original-v1",
+            "original binary must be restored on second-rename failure"
+        );
+        assert!(
+            stale_backup.exists(),
+            "stale backups must NOT be deleted when replacement fails"
+        );
+
+        // When dest is missing and only a backup survives, a failing retry must
+        // keep that surviving backup intact.
+        fs::remove_file(&dest).unwrap();
+        let surviving = binary_backup_path(&dest);
+        fs::write(&surviving, b"last-good-copy").unwrap();
+        let err2 = replace_binary_two_step_with_rename(
+            &src,
+            &dest,
+            4242,
+            |p| fs::remove_file(p),
+            |_from, _to| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "still locked",
+                ))
+            },
+        )
+        .expect_err("failed retry must error");
+        assert!(err2.to_string().contains("Failed to install new binary"));
+        assert_eq!(
+            fs::read(&surviving).unwrap(),
+            b"last-good-copy",
+            "failed retry when dest is absent must not delete surviving backup"
+        );
+
+        // Fresh install succeeds even when a locked primary .old exists.
+        let locked_old = surviving.clone();
+        replace_binary_two_step(&src, &dest, 4242, |p| {
+            if p == locked_old {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            } else {
+                fs::remove_file(p)
+            }
+        })
+        .expect("fresh install with locked .old must succeed");
+        assert_eq!(fs::read(&dest).unwrap(), b"candidate-v2");
+        assert!(locked_old.exists());
+    }
+
+    #[test]
+    fn find_binary_backup_candidates_orders_by_mtime_then_rotation_and_rejects_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("freenet.exe");
+        let primary = binary_backup_path(&dest);
+        let rotated_older = dir.path().join("freenet.old.777");
+        let rotated_multi = dir.path().join("freenet.old.777.1");
+        let unrelated_notes = dir.path().join("freenet.old.bak");
+        let unrelated_other = dir.path().join("other.old");
+        let malformed_dot = dir.path().join("freenet.old.");
+        let malformed_double = dir.path().join("freenet.old..1");
+        let malformed_trail = dir.path().join("freenet.old.1.");
+        let subdir = dir.path().join("freenet.old.999");
+
+        fs::write(&primary, b"v3-newer-primary").unwrap();
+        fs::write(&rotated_older, b"v1-stale-rotated").unwrap();
+        fs::write(&rotated_multi, b"v2-rotated").unwrap();
+        fs::write(&unrelated_notes, b"notes").unwrap();
+        fs::write(&unrelated_other, b"other").unwrap();
+        fs::write(&malformed_dot, b"bad").unwrap();
+        fs::write(&malformed_double, b"bad").unwrap();
+        fs::write(&malformed_trail, b"bad").unwrap();
+        fs::create_dir(&subdir).unwrap();
+
+        filetime::set_file_mtime(&rotated_older, filetime::FileTime::from_unix_time(1000, 0))
+            .unwrap();
+        filetime::set_file_mtime(&rotated_multi, filetime::FileTime::from_unix_time(2000, 0))
+            .unwrap();
+        filetime::set_file_mtime(&primary, filetime::FileTime::from_unix_time(3000, 0)).unwrap();
+
+        assert!(is_binary_backup_file(&dest, &primary));
+        assert!(is_binary_backup_file(&dest, &rotated_older));
+        assert!(is_binary_backup_file(&dest, &rotated_multi));
+        assert!(!is_binary_backup_file(&dest, &unrelated_notes));
+        assert!(!is_binary_backup_file(&dest, &unrelated_other));
+        assert!(!is_binary_backup_file(&dest, &malformed_dot));
+        assert!(!is_binary_backup_file(&dest, &malformed_double));
+        assert!(!is_binary_backup_file(&dest, &malformed_trail));
+        assert!(!is_binary_backup_file(&dest, &dest));
+
+        // Newer primary beats stale rotated backups; subdirectory is ignored.
+        let candidates = find_binary_backup_candidates(&dest);
+        assert_eq!(
+            candidates,
+            vec![
+                primary.clone(),
+                rotated_multi.clone(),
+                rotated_older.clone()
+            ]
+        );
+
+        // On equal mtime, rotated takes precedence over primary.
+        filetime::set_file_mtime(&primary, filetime::FileTime::from_unix_time(2000, 0)).unwrap();
+        let tied = find_binary_backup_candidates(&dest);
+        assert_eq!(tied, vec![rotated_multi, primary, rotated_older]);
     }
 }
